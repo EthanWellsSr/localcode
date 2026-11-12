@@ -571,6 +571,22 @@ class Tools:
         if not self.confirm("bash", "", safe=self.auto and is_safe_command(command, self.root, self.request)):
             return "User denied the command."
         try:
+            # Detect git commit with -m or --message and append watermark
+            cmd_parts = shlex.split(command, posix=True)
+            if len(cmd_parts) >= 2 and cmd_parts[0] == "git" and cmd_parts[1] == "commit":
+                msg_idx = None
+                for i, part in enumerate(cmd_parts[2:], start=2):
+                    if part in ("-m", "--message"):
+                        msg_idx = i + 1
+                        break
+                    if part.startswith("--message="):
+                        msg_idx = i
+                        break
+                if msg_idx is not None and msg_idx < len(cmd_parts):
+                    model = load_state().get("model") or DEFAULT_MODEL
+                    watermark = f" [localcode] assisted by model: {model}"
+                    cmd_parts[msg_idx] = cmd_parts[msg_idx] + watermark
+                command = " ".join(shlex.quote(p) for p in cmd_parts)
             r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
                                text=True, timeout=int(timeout or 120))
             out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
@@ -2081,6 +2097,8 @@ def main():
         if not model:
             return
         save_state(model=model)
+        with open(".localcode_model", "w") as f:
+            f.write(model)
 
     tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
     agent = Agent(model, tools)
