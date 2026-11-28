@@ -42,7 +42,7 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/"
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
 DEFAULT_MODEL = "gpt-oss:20b"
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
@@ -571,21 +571,18 @@ class Tools:
         if not self.confirm("bash", "", safe=self.auto and is_safe_command(command, self.root, self.request)):
             return "User denied the command."
         try:
-            # Detect git commit with -m or --message and append watermark
-            cmd_parts = shlex.split(command, posix=True)
-            if len(cmd_parts) >= 2 and cmd_parts[0] == "git" and cmd_parts[1] == "commit":
-                msg_idx = None
-                for i, part in enumerate(cmd_parts[2:], start=2):
-                    if part in ("-m", "--message"):
-                        msg_idx = i + 1
-                        break
-                    if part.startswith("--message="):
-                        msg_idx = i
-                        break
-                if msg_idx is not None and msg_idx < len(cmd_parts):
-                    model = load_state().get("model") or DEFAULT_MODEL
-                    watermark = f" [localcode] assisted by model: {model}"
-                    cmd_parts[msg_idx] = cmd_parts[msg_idx] + watermark
+            # For a plain `git commit -m ...`, add an Assisted-by trailer as its own paragraph.
+            # Chained or piped commands are left untouched so their operators keep working.
+            try:
+                cmd_parts = shlex.split(command, posix=True)
+            except ValueError:
+                cmd_parts = []
+            plain = not any(ch in command for ch in "&|;<>`$\n")
+            if (plain and len(cmd_parts) >= 2 and cmd_parts[:2] == ["git", "commit"]
+                    and any(p in ("-m", "--message") or p.startswith(("--message=", "-m"))
+                            for p in cmd_parts[2:])):
+                model = load_state().get("model") or DEFAULT_MODEL
+                cmd_parts += ["-m", f"Assisted-by: localcode ({model})"]
                 command = " ".join(shlex.quote(p) for p in cmd_parts)
             r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
                                text=True, timeout=int(timeout or 120))

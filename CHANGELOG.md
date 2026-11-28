@@ -2,6 +2,11 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.0.0 — 2026-11-28
+
+- Move the commit watermark out of the subject line into an `Assisted-by: localcode (<model>)` trailer.
+- Leave chained or piped `git commit` commands untouched instead of breaking their operators.
+
 ## v0.9.0 — 2026-11-06
 
 - Add `search` for project text search and `diff` for Git status and tracked changes.
