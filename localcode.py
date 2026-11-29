@@ -15,6 +15,7 @@ import atexit
 from collections import deque
 from contextlib import nullcontext
 import fnmatch
+from hashlib import sha256
 from html.parser import HTMLParser
 from itertools import chain, repeat
 import json
@@ -311,6 +312,7 @@ class Tools:
         self.auto = auto  # /auto: approve what looks safe, ask about the rest
         self.always = set()  # tool names approved for the rest of the session
         self.seen = {}  # (path, offset) -> (mtime, last line shown, last line asked for) for the repeat-read guard
+        self.applied_edits = {}  # path -> (operation, fingerprint of the resulting text) for the current request
         self.request = ""  # the user's latest message; /auto pushes only when it asks to
         self.plan = False  # /plan: only tools that look are allowed
 
@@ -407,8 +409,9 @@ class Tools:
     # each tool returns a string that is fed back to the model
 
     def forget(self):
-        """Drop the record of what's been read (the model no longer has it after /clear)."""
+        """Drop file history when clearing the conversation."""
         self.seen.clear()
+        self.applied_edits.clear()
 
     def read_file(self, path, offset=1, limit=None, budget=READ_BUDGET):
         p = self.resolve(path)
@@ -469,6 +472,7 @@ class Tools:
             return "User denied the write."
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+        self.applied_edits.pop(p, None)
         return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}"
 
     def edit_file(self, path, old_string, new_string, replace_all=False):
@@ -476,8 +480,13 @@ class Tools:
         if not p.is_file():
             return f"Error: {path} does not exist. Use write_file to create it."
         text = p.read_text(errors="replace")
+        operation = (old_string, new_string, bool(replace_all))
+        next_step = "Continue with any remaining changes, then use diff to verify."
         count = text.count(old_string)
         if count == 0:
+            applied = self.applied_edits.get(p)
+            if applied and applied[0] == operation and applied[1] == sha256(text.encode()).digest():
+                return f"Already applied: {self.rel(p)}. {next_step}"
             # The model is told to read the file again, so the repeat-read guard mustn't refuse it.
             self.seen = {k: v for k, v in self.seen.items() if k[0] != p}
             return ("Error: old_string not found. Read the file again and copy the exact text, "
@@ -489,7 +498,10 @@ class Tools:
         if not self.confirm("edit_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the edit."
         p.write_text(new)
-        return f"Edited {self.rel(p)}"
+        self.applied_edits[p] = (operation, sha256(new.encode()).digest())
+        line = text.count("\n", 0, text.index(old_string)) + 1
+        where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
+        return f"Edited {self.rel(p)} {where}. {next_step}"
 
     def list_dir(self, path="."):
         p = self.resolve(path)
@@ -936,6 +948,7 @@ class Agent:
         self.planned = self.tools.plan
         self.messages.append({"role": "user", "content": user_input})
         self.tools.request = user_input
+        self.tools.applied_edits.clear()
         nudged = False
         for _ in range(MAX_STEPS):
             content, tool_calls, native = self.chat_once()
