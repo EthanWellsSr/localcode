@@ -267,7 +267,9 @@ def clip_output(text, limit):
 SAFE_COMMANDS = {"ls", "pwd", "cd", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat", "du",
                  "which", "echo", "diff", "sort", "cut", "basename", "dirname", "date", "uname", "true"}
 UNSAFE_FLAGS = {"find": {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"},
-                "sort": {"-o", "--output"}, "rg": {"--pre"}, "tail": {"-f", "-F", "--follow"}}
+                "sort": {"--output"}, "rg": {"--pre"}, "tail": {"--follow"}, "date": {"--set"}, "file": {"--compile"}}
+# Short options that write files, set the clock or never exit, also when combined (-ro) or given a value (-ofile).
+UNSAFE_SHORT = {"sort": "o", "tail": "fF", "tree": "oR", "date": "s", "file": "C"}
 SAFE_GIT = {"status", "diff", "log", "show", "blame", "grep", "rev-parse", "ls-files", "describe", "shortlog"}
 GIT_LISTING = {"branch": {"-a", "-r", "-v", "-vv", "-l", "--list", "--all", "--show-current"},
                "tag": {"-l", "--list"}, "remote": {"-v"}}
@@ -345,9 +347,19 @@ def is_safe_command(command, root, request="", read_only=False):
     return all(cmd and _safe_simple_command(cmd, root, request, read_only) for cmd in commands)
 
 
+def _arg_paths(arg):
+    """The values in an argument that could be paths: the argument itself, a --flag=value value, and the value
+    attached to a short option (-o/tmp/x, -ro../x)."""
+    values = [arg]
+    if arg.startswith("-") and "=" in arg:
+        values.append(arg.split("=", 1)[1])
+    if arg.startswith("-") and not arg.startswith("--"):
+        values += [arg[i:] for i in range(2, len(arg)) if arg[i - 1].isalpha()]
+    return values
+
+
 def _safe_simple_command(cmd, root, request="", read_only=False):
-    for arg in cmd[1:]:
-        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
+    for value in (v for arg in cmd[1:] for v in _arg_paths(arg)):
         if value.startswith(("/", "~")) or ".." in Path(value).parts:
             try:
                 (root / os.path.expanduser(value)).resolve().relative_to(root)
@@ -355,7 +367,10 @@ def _safe_simple_command(cmd, root, request="", read_only=False):
                 return False
     name = cmd[0]
     if name in SAFE_COMMANDS:
-        return not any(a.split("=", 1)[0] in UNSAFE_FLAGS.get(name, ()) for a in cmd[1:])
+        short = UNSAFE_SHORT.get(name, "")
+        return not any(a.split("=", 1)[0] in UNSAFE_FLAGS.get(name, ())
+                       or a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in short)
+                       for a in cmd[1:])
     if name == "git" and len(cmd) > 1:
         if any(a.startswith(("--output", "-O", "--open-files-in-pager")) for a in cmd[2:]):
             return False
