@@ -1719,6 +1719,7 @@ COMMANDS = {
     "/copy": "copy the last reply to the clipboard",
     "/export": "save this conversation as Markdown: /export [path]",
     "/clear": "start a fresh conversation",
+    "/handoff": "have the model write handoff.md for another session to pick up from: /handoff [path]",
     "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
     "/auto": "toggle auto mode: approve safe edits, commands and fetches, ask about the rest",
@@ -1979,6 +1980,87 @@ def repair(agent, command, run_agent):
     return False
 
 
+HANDOFF_FILE = "handoff.md"
+HANDOFF_PROMPT = """/handoff: write a handoff document to {path} with write_file, so another coding agent that has \
+none of this conversation can pick up exactly where this session leaves off.
+
+First check the current state with diff, and read files where you need to; don't rely on memory alone and don't \
+invent anything. Then write {path} in Markdown with these sections:
+
+# Handoff: <the work, in one line>
+Start with the line "For the next agent: read this whole file before acting."
+## Goal
+What the user wants overall, in their terms, with every constraint and preference they stated.
+## Status
+Done, in progress or blocked, in one or two sentences.
+## Done so far
+The changes made, by file, and why.
+## Next steps
+An ordered list of concrete actions that name files, functions and commands.
+## Decisions and gotchas
+Choices made and why, approaches that failed, and things to avoid.
+## How to verify
+The commands or checks that show the work is correct, and their last known result.
+## Open questions
+Anything the user still has to decide, or "None".
+
+Keep it under about 150 lines. When the file is written, reply with one sentence.
+
+Session facts gathered by localcode (the requests are excerpts, oldest first):
+{facts}"""
+
+
+def git_facts(root):
+    """Branch, recent commits, status and diff size, for the handoff; empty outside a Git repository."""
+    facts = []
+    for label, command in [("Branch", ["git", "rev-parse", "--abbrev-ref", "HEAD"]),
+                           ("Recent commits", ["git", "log", "--oneline", "-5"]),
+                           ("Status", ["git", "status", "--short"]),
+                           ("Uncommitted diff size", ["git", "diff", "--stat", "HEAD"])]:
+        try:
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        lines = result.stdout.rstrip().splitlines()
+        if result.returncode or not lines:
+            continue
+        shown = lines[:30] + ([f"... {len(lines) - 30} more lines"] if len(lines) > 30 else [])
+        facts.append(f"{label}:\n" + "\n".join("  " + line for line in shown))
+    return facts
+
+
+def handoff_facts(agent):
+    """What localcode knows about the session without asking the model: requests, outcomes, files and Git."""
+    facts = [f"Date: {time.strftime('%Y-%m-%d %H:%M')}", f"Model: {agent.model}", f"Project: {agent.tools.root}"]
+    starts = [i for i, m in enumerate(agent.messages) if any(m is s for s in agent.request_starts)]
+    recaps = [recap_request(agent.messages[a:b]) for a, b in zip(starts, starts[1:] + [len(agent.messages)])]
+    if len(recaps) > 15:
+        recaps = [f"- ({len(recaps) - 15} earlier requests not shown)"] + recaps[-15:]
+    facts.append("Requests this session:\n" + ("\n".join(recaps) if recaps else "  (none yet)"))
+    return "\n".join(facts + git_facts(agent.tools.root))
+
+
+def handoff(agent, path, run_agent):
+    """/handoff: have the model write a handoff document another session can pick the work up from.
+
+    localcode gathers the session's requests, outcomes, changed files and Git state itself, so they survive
+    history compaction, and the model writes the document with its usual tools and approvals."""
+    if agent.tools.plan:
+        print(yellow("/handoff needs to write a file, and plan mode is on. /plan to turn it off, then try again."))
+        return False
+    target = agent.tools.resolve(path or HANDOFF_FILE)
+    before = target.read_bytes() if target.is_file() else None
+    name = agent.tools.rel(target)
+    prompt = HANDOFF_PROMPT.format(path=name, facts=handoff_facts(agent))
+    run_agent(prompt, request="/handoff")
+    after = target.read_bytes() if target.is_file() else None
+    if after is None or after == before:
+        print(yellow(f"/handoff: the model didn't write {name}. Try again, or ask it to write the handoff directly."))
+        return False
+    print(green(f"✓ Wrote {name}.") + dim(" In a new session, ask the model to continue from it."))
+    return True
+
+
 def fmt_tokens(n):
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
@@ -2006,7 +2088,9 @@ def welcome_lines(agent):
     return [bold("Your project. Your models.") + dim(f"  localcode v{VERSION}"),
             dim("Start with a task, or explore before making changes."), "",
             dim("/model") + " choose a model   " + dim("/help") + " keys and commands",
-            instructions_status(agent.instructions)]
+            instructions_status(agent.instructions)] + (
+        [green(f"✓ {HANDOFF_FILE} found") + dim(f" · ask the model to continue from {HANDOFF_FILE}")]
+        if (agent.tools.root / HANDOFF_FILE).is_file() else [])
 
 
 def show_status(agent):
@@ -3057,6 +3141,13 @@ def main():
                     elif cmd == "/yolo":
                         tools.auto_approve, tools.auto = not tools.auto_approve, False
                         print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))
+                    elif cmd == "/handoff":
+                        try:
+                            handoff(agent, rest.strip(), screen.run_agent)
+                        except KeyboardInterrupt:
+                            print(yellow("\nInterrupted. /handoff stopped."))
+                        except RuntimeError as e:
+                            print(red(f"Model error: {e}"))
                     elif cmd == "/repair":
                         try:
                             repair(agent, rest.strip(), screen.run_agent)

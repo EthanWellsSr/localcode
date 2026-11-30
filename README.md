@@ -58,6 +58,8 @@ Auto mode is on by default. It approves actions that are clearly safe and still 
 
 `/repair <command>` (for example `/repair pytest`) runs the command, and while it fails, gives the output to the model to find and fix the cause; then it runs the command again. It stops when the command passes, after 5 fix attempts, or when an attempt changes no files. You typed the command, so it runs like a `!` command without asking; the model's edits and commands go through the usual approvals. The command's output doesn't count as your words, so text like "push" in it doesn't let auto mode push. Ctrl-C stops the loop. It isn't available in plan mode.
 
+`/handoff` asks the model to write `handoff.md` for another session, or another model, to continue from: the goal, status, what's done, ordered next steps, decisions and gotchas, how to verify, and open questions. localcode gathers the session's requests, their outcomes, the files they changed and the Git state itself and gives them to the model, so they're included even after the history has been compacted. The model checks the current diff before writing, and the write goes through the usual approvals. When a project has a `handoff.md`, the welcome screen says so; ask the model to continue from it.
+
 Plan mode (`/plan`) is for when you want to hear the model's plan before anything changes. While it's on, the model can read files, search, fetch pages and run read-only commands, and it's told to reply with what it understood and what it would do. Writes, edits, installs, test runs, git changes and other commands are refused, whatever the approval mode. The status line shows when it's on; `/plan` again lets the model make changes. Smaller models don't always follow "confirm before you act" in a message, so use plan mode when it matters.
 
 ## Output
@@ -103,6 +105,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
 | `/clear` | Start a fresh conversation (re-reads `AGENTS.md`) |
+| `/handoff [path]` | Have the model write `handoff.md` (or `path`) so another session can pick up the work |
 | `/repair <command>` | Run a command; while it fails, the model fixes the project and localcode runs it again (up to 5 attempts) |
 | `/plan` | Toggle plan mode: the model can only read and search, and replies with a plan |
 | `/auto` | Toggle auto mode: approve safe edits, commands and fetches, ask about the rest |
