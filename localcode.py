@@ -424,6 +424,20 @@ class Tools:
         except ValueError:
             return False
 
+    def outside_denied(self, tool, p):
+        """None when p is inside the project or the user allows the read; otherwise the refusal for the model.
+
+        Reads outside the project always ask, in every mode but /yolo: with web_fetch auto-approved, a read that
+        didn't ask could send ~/.ssh or a .env file elsewhere."""
+        try:
+            p.relative_to(self.root)
+            return None
+        except ValueError:
+            pass
+        if self.confirm(tool, f"{p} (outside the project)"):
+            return None
+        return f"User denied access to {p}, which is outside the project."
+
     def approvals(self):
         return "yolo" if self.auto_approve else "auto" if self.auto else "ask"
 
@@ -511,6 +525,9 @@ class Tools:
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} is not a file"
+        denied = self.outside_denied("read_file", p)
+        if denied:
+            return denied
         offset = max(1, int(offset or 1))
         mtime = p.stat().st_mtime
         source = p.read_bytes()
@@ -710,6 +727,9 @@ class Tools:
         p = self.resolve(path)
         if not p.is_dir():
             return f"Error: {path} is not a directory"
+        denied = self.outside_denied("list_dir", p)
+        if denied:
+            return denied
         entries = sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name))
         return "\n".join(e.name + ("/" if e.is_dir() else "") for e in entries if e.name not in IGNORED_DIRS) or "(empty)"
 
@@ -721,6 +741,9 @@ class Tools:
 
     def glob(self, pattern, path="."):
         base = self.resolve(path)
+        denied = self.outside_denied("glob", base)
+        if denied:
+            return denied
         # fnmatch's **/ needs at least one directory; in glob patterns it also matches none (src/**/*.ts: src/a.ts).
         patterns = {pattern, pattern.replace("**/", "")}
         hits = [self.rel(f) for f in self._walk(base)
@@ -737,6 +760,9 @@ class Tools:
         context = max(0, min(5, int(context)))
         limit = max(1, min(150, int(limit)))
         base = self.resolve(path)
+        denied = self.outside_denied("search", base)
+        if denied:
+            return denied
         files = [base] if base.is_file() else self._walk(base)
         out, used = [], 0
         for f in files:
