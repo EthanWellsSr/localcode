@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.4.0 — 2026-11-30
+
+- `/model` offers each model's own thinking levels as Ollama reports them (Ollama 0.34.3 and later): for example off to extra-high for Qwen 3.8, off to max for Glimmer, on/off/medium for Nemotron 3.5, and on/off for Gemma 4, GLM and DeepSeek 3.1. The picker marks Ollama's default; models with one fixed setting skip it.
+
 ## v1.3.0 — 2026-11-30
 
 - Add `/handoff [path]`: the model writes `handoff.md` with the goal, status, what's done, next steps, decisions, how to verify and open questions, so another session or model can continue the work. The welcome screen mentions a project's `handoff.md`.
