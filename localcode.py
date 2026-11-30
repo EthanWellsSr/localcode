@@ -799,7 +799,7 @@ class Tools:
             except (TypeError, ValueError):
                 timeout = BASH_TIMEOUT
             code, out = run_process(command, self.root, timeout, shell=True)
-            out = out.strip()
+            out = clip_output(out.strip(), COMMAND_OUTPUT_BUDGET)
             status = f"exit code {code}" if code is not None else f"Error: command timed out after {timeout}s"
             return f"{status}\n{out}" if out else status
         except OSError as e:
@@ -1391,7 +1391,7 @@ class Agent:
                 if (name in ("read_file", "read_files") and not result.startswith("Error:")
                         or name in ("edit_file", "apply_files") and "\n\nCurrent full file " in result):
                     after_read = True
-                result = clip_output(result, COMMAND_OUTPUT_BUDGET if name == "bash" else MAX_TOOL_OUTPUT)
+                result = clip_output(result, MAX_TOOL_OUTPUT)
                 first = result.splitlines()[0] if result else ""
                 print(dim(f"  └ {first[:120]}" + (f"  (+{result.count(chr(10))} lines)" if "\n" in result else "")))
                 self.add_tool_result(name, result, native)
