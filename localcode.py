@@ -3124,7 +3124,7 @@ def pull_model(name):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Coding agent for local Ollama models")
+    ap = argparse.ArgumentParser(prog="localcode", description="Coding agent for local Ollama models")
     ap.add_argument("prompt", nargs="*", help="run one task and exit")
     ap.add_argument("-m", "--model", help="model to use (default: last one picked, else " + DEFAULT_MODEL + ")")
     ap.add_argument("-C", "--cwd", default=".", help="project directory")
