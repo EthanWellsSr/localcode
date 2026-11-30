@@ -1350,9 +1350,10 @@ class Agent:
         # 3. What is left is the current work; refuse rather than let Ollama silently drop part of it.
         if total > MAX_PROMPT * limit:
             raise ContextTooLarge(
-                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens, more than the {NUM_CTX:,}-token "
-                "context leaves room for, even after compacting earlier history. Ask for a narrower change or for "
-                "less source at once, or /clear to start over. The conversation is kept for /export.")
+                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens even after compacting earlier history, "
+                f"over the {int(MAX_PROMPT * NUM_CTX):,}-token limit ({MAX_PROMPT:.0%} of the {NUM_CTX:,}-token "
+                "context, leaving room for the reply). Ask for a narrower change or for less source at once, or "
+                "/clear to start over. The conversation is kept for /export.")
         return current, recapped, shortened
 
     def chat_once(self, retry_prompt=None, after_read=False, hold_reply=False):
