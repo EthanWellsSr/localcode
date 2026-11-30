@@ -3008,6 +3008,121 @@ class Screen:
         self._w("\033[?25h\033[?1006l\033[?1000l\033[?2004l\033[r\033[?1049l")
 
 
+# ---------------------------------------------------------------- setup: update, Ollama and the first model
+
+REPO = os.environ.get("LOCALCODE_REPO", "EthanWellsSr/localcode")
+SOURCE_DIR = Path(__file__).resolve().parent
+
+
+def ask_yes(question):
+    """A yes-or-no question for a person at a terminal; never asks (no) when there's no terminal."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        return input(f"{question} [Y/n] ").strip().lower() in ("", "y", "yes")
+    except EOFError:
+        return False
+
+
+def update():
+    """localcode --update: fast-forward a git install, or replace the files from the latest archive."""
+    if (SOURCE_DIR / ".git").exists() and shutil.which("git"):
+        print(dim(f"Updating {SOURCE_DIR} with git pull"))
+        result = subprocess.run(["git", "-C", str(SOURCE_DIR), "pull", "--ff-only"], capture_output=True,
+                                encoding="utf-8", errors="replace")
+        if result.returncode:
+            sys.exit(red("Couldn't update: ") + (result.stderr or result.stdout).strip()
+                     + "\nIf you changed files in this install, commit or discard the changes and try again.")
+    else:
+        import io
+        import tarfile
+        ref = os.environ.get("LOCALCODE_REF", "main")
+        url = f"https://codeload.github.com/{REPO}/tar.gz/{ref}"
+        print(dim(f"Downloading {url}"))
+        try:
+            with urllib.request.urlopen(url, timeout=60, context=web_context()) as resp:
+                archive = tarfile.open(fileobj=io.BytesIO(resp.read()), mode="r:gz")
+        except (urllib.error.URLError, OSError, tarfile.TarError) as error:
+            sys.exit(red(f"Couldn't download the update: {error}"))
+        for member in archive.getmembers():
+            parts = Path(member.name).parts[1:]  # drop the archive's top folder
+            if not member.isfile() or not parts or ".." in parts:
+                continue
+            target = SOURCE_DIR.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.extractfile(member).read())
+    version = subprocess.run([sys.executable, str(SOURCE_DIR / "localcode.py"), "--version"], capture_output=True,
+                             encoding="utf-8", errors="replace").stdout.strip()
+    print(green(f"✓ {version or 'Updated'}"))
+
+
+def ollama_install_hint():
+    if sys.platform == "darwin":
+        return "Install it from https://ollama.com/download (or `brew install ollama`), then open it once."
+    if WINDOWS:
+        return "Install it with `winget install Ollama.Ollama` or from https://ollama.com/download."
+    return "Install it with `curl -fsSL https://ollama.com/install.sh | sh`."
+
+
+def start_ollama():
+    """Offer to start an installed but stopped Ollama, then wait for it. Returns whether it's reachable."""
+    app = Path("/Applications/Ollama.app")
+    binary = shutil.which("ollama") or next((str(p) for p in (
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",) if p.is_file()), None)
+    if not (binary or (sys.platform == "darwin" and app.is_dir())):
+        print(red(f"Can't reach Ollama at {OLLAMA_HOST}, and it doesn't seem to be installed.") + "\n"
+              + ollama_install_hint() + "\nFor a server elsewhere, set OLLAMA_HOST to its address.")
+        return False
+    print(yellow(f"Can't reach Ollama at {OLLAMA_HOST}: it's installed but not running."))
+    if not ask_yes("Start it now?"):
+        print("Open the Ollama app, or run `ollama serve`, then start localcode again.")
+        return False
+    if sys.platform == "darwin" and app.is_dir():
+        subprocess.Popen(["open", "-a", "Ollama"])
+    else:
+        flags = (subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000008) if WINDOWS else 0  # DETACHED_PROCESS
+        subprocess.Popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=not WINDOWS, creationflags=flags)
+    for _ in range(40):
+        time.sleep(0.5)
+        try:
+            list_models()
+            print(green("✓ Ollama is running."))
+            return True
+        except (urllib.error.URLError, OSError):
+            continue
+    print(red("Ollama didn't start within 20 seconds.") + " Run `ollama serve` to see why.")
+    return False
+
+
+def pull_model(name):
+    """Download a model through Ollama with a progress line. Returns whether it finished."""
+    print(dim(f"Downloading {name}. Ctrl-C stops; running this again resumes."))
+    shown = ""
+    try:
+        for event in ollama("/api/pull", {"model": name, "stream": True}, stream=True):
+            if event.get("error"):
+                print("\n" + red(f"Download failed: {event['error']}"))
+                return False
+            total, done = event.get("total"), event.get("completed")
+            line = (f"  {event.get('status', '')}"
+                    + (f"  {done / 1e9:5.1f} / {total / 1e9:.1f} GB  {100 * done // total:3d}%" if total and done else ""))
+            if line != shown:
+                print("\r\033[2K" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
+                shown = line
+            if event.get("status") == "success":
+                print("\n" + green(f"✓ {name} is ready."))
+                return True
+    except KeyboardInterrupt:
+        print("\n" + yellow("Download stopped.") + f" Run `ollama pull {name}` or localcode again to resume.")
+        return False
+    except (urllib.error.URLError, OSError) as error:
+        print("\n" + red(f"Download failed: {error}"))
+        return False
+    print()
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="Coding agent for local Ollama models")
     ap.add_argument("prompt", nargs="*", help="run one task and exit")
@@ -3027,8 +3142,11 @@ def main():
     ap.add_argument("--think", type=str.lower, metavar="LEVEL",
                     help="thinking level, if the model offers one (/model lists them): on, off, low, medium, high, "
                          "or default")
+    ap.add_argument("--update", action="store_true", help="update localcode to the latest version and exit")
     ap.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     args = ap.parse_args()
+    if args.update:
+        return update()
     root = Path(args.cwd).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"project directory does not exist or is not a directory: {root}")
@@ -3042,11 +3160,15 @@ def main():
     try:
         installed = list_models()
     except (urllib.error.URLError, OSError):
-        sys.exit(red(f"Can't reach Ollama at {OLLAMA_HOST}.") +
-                 "\nOpen the Ollama app, or run `ollama serve`." +
-                 "\nFor another server, set OLLAMA_HOST to its address.")
+        if not start_ollama():
+            sys.exit(1)
+        installed = list_models()
     if not installed:
-        sys.exit(red(f"No models installed. Try `ollama pull {DEFAULT_MODEL}`."))
+        if not ask_yes(f"No models are installed yet. Download {DEFAULT_MODEL} (about 13 GB) now?"):
+            sys.exit(red("No models installed.") + f" Download one with `ollama pull {DEFAULT_MODEL}`.")
+        if not pull_model(DEFAULT_MODEL):
+            sys.exit(1)
+        installed = list_models()
     # -m flag, then LOCALCODE_MODEL, then the model picked last time, then the built-in default
     model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model") or DEFAULT_MODEL
     if model not in installed:

@@ -1,0 +1,72 @@
+# Runs the one-line installers on fresh macOS, Ubuntu and Windows machines, from this commit's branch, then
+# checks the installed command and --update. Not a unit-test suite (see AGENTS.md).
+name: Install
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  posix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        source: [git, archive]
+    runs-on: ${{ matrix.os }}
+    env:
+      LOCALCODE_REPO: ${{ github.repository }}
+      LOCALCODE_REF: ${{ github.head_ref || github.ref_name }}
+      LOCALCODE_INSTALL_OLLAMA: "no"
+      LOCALCODE_NO_GIT: ${{ matrix.source == 'archive' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install with the one-liner
+        run: sh install.sh
+      - name: Installed command works
+        run: |
+          "$HOME/.local/bin/localcode" --version
+          grep -q "$(sed -n 's/^VERSION = "\(.*\)"/\1/p' localcode.py)" <<< "$("$HOME/.local/bin/localcode" --version)"
+      - name: Running the installer again updates in place
+        run: sh install.sh
+      - name: localcode --update
+        run: |
+          "$HOME/.local/bin/localcode" --update
+          "$HOME/.local/bin/localcode" --version
+      - name: Clear message when Ollama isn't installed
+        run: |
+          out=$("$HOME/.local/bin/localcode" "hello" < /dev/null 2>&1) && exit 1 || true
+          echo "$out"
+          echo "$out" | grep -q "doesn't seem to be installed"
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [git, archive]
+    runs-on: windows-latest
+    env:
+      LOCALCODE_REPO: ${{ github.repository }}
+      LOCALCODE_REF: ${{ github.head_ref || github.ref_name }}
+      LOCALCODE_INSTALL_OLLAMA: "no"
+      LOCALCODE_NO_GIT: ${{ matrix.source == 'archive' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install with the one-liner (Windows PowerShell 5.1, as irm | iex runs it)
+        shell: powershell
+        run: Get-Content -Raw install.ps1 | Invoke-Expression
+      - name: Installed command works
+        shell: powershell
+        run: |
+          $cmd = Join-Path $env:LOCALAPPDATA "localcode\bin\localcode.cmd"
+          & $cmd --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (([Environment]::GetEnvironmentVariable("Path", "User") -split ";") -contains (Split-Path $cmd))) { throw "bin not on the user PATH" }
+      - name: Running the installer again updates in place
+        shell: powershell
+        run: Get-Content -Raw install.ps1 | Invoke-Expression
+      - name: localcode --update
+        shell: powershell
+        run: |
+          & (Join-Path $env:LOCALAPPDATA "localcode\bin\localcode.cmd") --update
+          if ($LASTEXITCODE -ne 0) { exit 1 }
