@@ -1270,6 +1270,12 @@ class Agent:
             failures.append(f"{label}\n{failure}")
         return "\n\n".join(failures)
 
+    def add_tool_result(self, name, result, native):
+        if native:
+            self.messages.append({"role": "tool", "content": result, "tool_name": name})
+        else:
+            self.messages.append({"role": "user", "content": f"Tool result for {name}:\n{result}"})
+
     @staticmethod
     def show_reply(content):
         printer = StreamPrinter()
@@ -1350,7 +1356,7 @@ class Agent:
                                   **({"tool_calls": tool_calls} if native else {}),
                                   **({"thinking": self.last_thinking} if self.last_thinking else {})})
             after_read = False
-            for call in tool_calls:
+            for index, call in enumerate(tool_calls):
                 fn = call.get("function", {})
                 name = fn.get("name", "")
                 args, error = tool_arguments(name, fn.get("arguments", {}))
@@ -1367,7 +1373,14 @@ class Agent:
                     result = REPEAT_STOP if warned else REPEAT_NOTE.format(count=repeats[signature] - 1)
                     warned = True
                 else:
-                    result = error or str(self.tools.call(name, args, model=model))
+                    try:
+                        result = error or str(self.tools.call(name, args, model=model))
+                    except KeyboardInterrupt:
+                        # Answer this call and the rest, or the next request would carry unanswered tool calls.
+                        for skipped in tool_calls[index:]:
+                            self.add_tool_result(skipped.get("function", {}).get("name", ""),
+                                                 "Interrupted: the user stopped this before it finished.", native)
+                        raise
                 if name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied ")):
                     repeats.clear()
                     warned = False
@@ -1381,10 +1394,7 @@ class Agent:
                 result = clip_output(result, COMMAND_OUTPUT_BUDGET if name == "bash" else MAX_TOOL_OUTPUT)
                 first = result.splitlines()[0] if result else ""
                 print(dim(f"  └ {first[:120]}" + (f"  (+{result.count(chr(10))} lines)" if "\n" in result else "")))
-                if native:
-                    self.messages.append({"role": "tool", "content": result, "tool_name": name})
-                else:
-                    self.messages.append({"role": "user", "content": f"Tool result for {name}:\n{result}"})
+                self.add_tool_result(name, result, native)
             if looping:
                 print(yellow("Stopped: the model kept repeating the same tool call."))
                 return False
