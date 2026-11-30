@@ -42,6 +42,14 @@ Use `search` to find text or regex matches in project files. Use `diff` to inspe
 
 Long files are returned in pages with the exact `offset` to read next. If the model repeats a read on an unchanged file, localcode returns the requested lines again so the model can use them directly. Asking for more lines, or reading again after a failed edit, returns the text.
 
+localcode includes a compact map of source paths, declarations, and local imports with each request. The model can read related source files together and propose a batch of whole-file edits. Existing files in a batch must still match a full read from the current request. localcode previews the batch before applying it through the usual approvals.
+
+Use repeatable `--check` options to authorize specific project checks after edits. localcode runs those commands without a shell, gives the model one repair attempt on failure, and runs the checks again. In one-shot mode, a remaining verification failure exits with status 1.
+
+```sh
+localcode --check './node_modules/.bin/tsc --noEmit' 'Update the announcements screen'
+```
+
 Writes, edits, shell commands and web fetches show a diff, the command or the URL and ask before running: `[Y]es / [n]o / [a]lways for this tool`. Enter accepts; `a` remembers that tool for the current session. The status line shows the approval mode; `/status` also lists tools you've allowed for the session.
 
 Auto mode is on by default. It approves actions that are clearly safe and still asks about the rest. It approves writes and edits inside the project (but not in `.git`), web fetches, and commands that only read (`ls`, `cat`, `grep`, `find`, …), git queries (`status`, `diff`, `log`, `show`, …), `git add`, `git commit` with a message, and test or build runs (`pytest`, `npm test`, `cargo test`, `go test`, `make test`, …), chained with `&&`, `||`, `;` or `|`. A plain `git push` (optionally `-u origin <branch>`) is approved only when your own latest message asks to push, such as "commit and push"; the model deciding to push by itself still asks. It still asks about anything that names a path outside the project, uses redirects, `$` variables or command substitution, force-pushes, deletes branches or tags, amends commits, deletes files, installs, or runs other scripts. Use `--no-auto` or `/auto` to turn auto mode off. Test runs execute your project's code, so use localcode only in projects you trust.
@@ -137,6 +145,12 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 
 ## Model notes
+
+`--direct-tools` is an opt-in mode for models that describe tool calls in prose or get stuck before sending one. It uses minimal reasoning and zero temperature. After reading source files, the model's next reply must be a JSON tool call or final answer. The flag applies to the launch, so you can run Gemma separately from your usual GPT-OSS session.
+
+```sh
+localcode -m gemma4:26b-a4b-it-qat --direct-tools
+```
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 

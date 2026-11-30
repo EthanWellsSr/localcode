@@ -4,3 +4,4 @@ __pycache__/
 build/
 *.egg-info/
 RTX 5060 Ti - Micro Center.txt
+.aider*
