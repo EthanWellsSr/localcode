@@ -2,6 +2,19 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.1.0 — 2026-11-30
+
+- Add `/repair <command>`: run a command and, while it fails, let the model fix the project and run it again, up to 5 attempts.
+- Compact long conversations before sending them to Ollama: earlier requests become a short recap and older tool output is shortened, with no extra model calls. A request still too large stops with a message naming the limit.
+- Stop a model that repeats the same tool call, and fail one-shot runs that hit the step limit or get two empty replies.
+- Keep the start and the end of long command output; shell output sent to the model is capped at 10,000 characters.
+- Tell the model when its tool-call arguments aren't valid JSON instead of running the tool without them.
+- Run commands with no stdin, in bash, in their own process group: timeouts and Ctrl-C stop the whole group, and a command that leaves background jobs running returns when it exits.
+- Keep CRLF line endings and non-UTF-8 bytes when editing files; refuse an empty `old_string` in `edit_file`.
+- Answer every tool call when Ctrl-C interrupts a tool.
+- Auto mode: ask about `sed`, values attached to short options (`sort -o/tmp/x`), `tree -o`, `date -s` and `tail -f` combinations, and ask before reading, listing or searching outside the project.
+- `diff` works before the first commit, and `glob` matches files directly under `**/`.
+
 ## v1.0.0 — 2026-11-28
 
 - Move the commit watermark out of the subject line into an `Assisted-by: localcode (<model>)` trailer.
