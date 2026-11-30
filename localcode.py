@@ -773,8 +773,16 @@ class Tools:
                 cwd=self.root, capture_output=True, text=True, timeout=10)
             if status.returncode:
                 return f"Error: couldn't read Git status: {status.stderr.strip()}"
+            # Before the first commit there is no HEAD: compare tracked files with the empty tree instead.
+            head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                                  cwd=self.root, capture_output=True, text=True, timeout=10)
+            base, against = "HEAD", "HEAD"
+            if head.returncode:
+                empty = subprocess.run(["git", "hash-object", "-t", "tree", "/dev/null"],
+                                       cwd=self.root, capture_output=True, text=True, timeout=10)
+                base, against = empty.stdout.strip(), "an empty tree (no commits yet)"
             changes = subprocess.run(
-                ["git", "diff", "--no-ext-diff", "--unified=3", "HEAD", "--", *pathspec],
+                ["git", "diff", "--no-ext-diff", "--unified=3", base, "--", *pathspec],
                 cwd=self.root, capture_output=True, text=True, timeout=10)
             if changes.returncode:
                 return f"Error: couldn't read Git diff: {changes.stderr.strip()}"
@@ -790,7 +798,7 @@ class Tools:
         if status.stdout.strip():
             parts.append("Git status:\n" + status.stdout.strip())
         if changes.stdout.strip():
-            parts.append("Tracked changes compared with HEAD:\n" + changes.stdout.strip())
+            parts.append(f"Tracked changes compared with {against}:\n" + changes.stdout.strip())
         if untracked.stdout.strip():
             parts.append("Untracked files (read these with read_file to inspect their contents):\n"
                          + untracked.stdout.strip())
