@@ -50,6 +50,7 @@ DEFAULT_MODEL = "gpt-oss:20b"
 VERSION = "1.0.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
+MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 MAX_TOOL_OUTPUT = 24000
@@ -1271,6 +1272,7 @@ class Agent:
         self.messages = [{"role": "system", "content": prompt}]
         self.tools.forget()
         self.ctx_used, self.last_speed = 0, 0.0
+        self.edited = False
         self.request_starts = []  # the user message that starts each request, for compaction
         self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
 
@@ -1480,7 +1482,8 @@ class Agent:
         if printer.needs_newline:
             print()
 
-    def run(self, user_input):
+    def run(self, user_input, request=None):
+        """Handle one user request. request, when given, replaces user_input as the user's own words for approvals."""
         # Reasoning models need their own reasoning between tool calls of a task (without it gpt-oss starts
         # thinking out loud in its replies), but not from tasks that are finished.
         for message in self.messages:
@@ -1493,7 +1496,8 @@ class Agent:
         self.planned = self.tools.plan
         self.messages.append({"role": "user", "content": user_input})
         self.request_starts.append(self.messages[-1])
-        self.tools.request = user_input
+        self.tools.request = user_input if request is None else request
+        self.edited = False  # whether a file change succeeded in this request; /repair stops without one
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
         self.tools.applied_edits.clear()
@@ -1585,6 +1589,7 @@ class Agent:
                 if name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied ")):
                     repeats.clear()
                     warned = False
+                    self.edited = True
                 changed = changed or (
                     name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
@@ -1614,6 +1619,7 @@ COMMANDS = {
     "/copy": "copy the last reply to the clipboard",
     "/export": "save this conversation as Markdown: /export [path]",
     "/clear": "start a fresh conversation",
+    "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
     "/auto": "toggle auto mode: approve safe edits, commands and fetches, ask about the rest",
     "/yolo": "toggle auto-approve for everything, including risky commands",
@@ -1756,6 +1762,21 @@ def read_input(screen=None):
         return "\n".join(lines).strip()
 
 
+def run_user_command(command, cwd, timeout):
+    """Run a command the user typed, show its output, and return (exit code or None, bounded output, status)."""
+    print(cyan("$ " + command))
+    try:
+        code, output = run_process(command, str(cwd), timeout, shell=True)
+        status = f"exit code {code}" if code is not None else f"timed out after {timeout} seconds"
+    except OSError as e:
+        code, output, status = None, "", f"could not run command: {e}"
+    output = clip_output(output, COMMAND_OUTPUT_BUDGET)
+    if output:
+        print(output, end="" if output.endswith("\n") else "\n")
+    print(dim(f"[{status}]"))
+    return code, output, status
+
+
 def run_bang_command(text, cwd):
     """Run an explicit ! command, show its output, and return it as model context."""
     if not text.startswith("!"):
@@ -1763,17 +1784,53 @@ def run_bang_command(text, cwd):
     command = text[1:].strip()
     if not command:
         return ""
-    print(cyan("$ " + command))
-    try:
-        code, output = run_process(command, str(cwd), 60, shell=True)
-        status = f"exit code {code}" if code is not None else "timed out after 60 seconds"
-    except OSError as e:
-        output, status = "", f"could not run command: {e}"
-    output = clip_output(output, COMMAND_OUTPUT_BUDGET)
-    if output:
-        print(output, end="" if output.endswith("\n") else "\n")
-    print(dim(f"[{status}]"))
+    _, output, status = run_user_command(command, cwd, 60)
     return f"User ran: {command}\nCommand output:\n{output}\n[{status}]"
+
+
+REPAIR_PROMPT = ("/repair: the command `{command}` fails ({status}). Find the cause in this project and fix it with "
+                 "file edits. When you're done, reply with a short summary; localcode then runs the command again.\n\n"
+                 "Command output:\n{output}")
+REPAIR_RETRY_PROMPT = ("/repair: after your changes, `{command}` still fails ({status}). Attempt {attempt} of "
+                       "{limit}. Fix what remains, then reply with a short summary.\n\nCommand output:\n{output}")
+
+
+def repair(agent, command, run_agent):
+    """/repair: run the user's command; while it fails, have the model fix the project and run it again.
+
+    The user typed the command, so it runs like a ! command, without approval, every time. The model's edits go
+    through the usual approvals. Stops when the command passes, after MAX_REPAIR_ATTEMPTS fixes, or when a fix
+    attempt ends without a file change. Returns whether the command passed.
+    """
+    if not command:
+        print(yellow("Usage: /repair <command>, for example /repair pytest"))
+        return False
+    if agent.tools.plan:
+        print(yellow("/repair needs to change files, and plan mode is on. /plan to turn it off, then try again."))
+        return False
+    for attempt in range(MAX_REPAIR_ATTEMPTS + 1):
+        code, output, status = run_user_command(command, agent.tools.root, BASH_TIMEOUT)
+        if code == 0:
+            fixes = f" after {attempt} repair attempt{'s' if attempt != 1 else ''}" if attempt else ""
+            print(green(f"✓ {command} passed{fixes}."))
+            return True
+        if attempt == MAX_REPAIR_ATTEMPTS:
+            break
+        print(dim(f"Repair attempt {attempt + 1} of {MAX_REPAIR_ATTEMPTS}"))
+        template = REPAIR_RETRY_PROMPT if attempt else REPAIR_PROMPT
+        prompt = template.format(command=command, status=status, output=output or "(no output)",
+                                 attempt=attempt + 1, limit=MAX_REPAIR_ATTEMPTS)
+        # Only the typed command counts as the user's words for approvals, not the output it printed.
+        if run_agent(prompt, request=f"/repair {command}") is False:
+            print(yellow(f"/repair stopped: that attempt ended without a successful answer (see above), so {command} "
+                         "wasn't run again."))
+            return False
+        if not agent.edited:
+            print(yellow(f"/repair stopped: the model changed no files, so {command} would fail the same way."))
+            return False
+    print(yellow(f"/repair gave up after {MAX_REPAIR_ATTEMPTS} attempts: {command} still fails. "
+                 "The changes so far are kept for review."))
+    return False
 
 
 def fmt_tokens(n):
@@ -2236,10 +2293,10 @@ class Screen:
                         self.rec.cur = self.rec.cur[:-1]
                         self._w("\b \b")
 
-    def run_agent(self, text):
+    def run_agent(self, text, request=None):
         """Keep wheel/page input out of terminal echo while the model and tools run."""
         if not self.active:
-            return self.agent.run(text)
+            return self.agent.run(text, request)
         import termios
 
         self.busy_fd = sys.stdin.fileno()
@@ -2274,7 +2331,7 @@ class Screen:
         self._w("\033[?25l")  # nothing to type while the model works; the cursor would sit in the output
         try:
             thread.start()
-            return self.agent.run(text)
+            return self.agent.run(text, request)
         finally:
             done.set()
             if thread.ident is not None:
@@ -2822,6 +2879,13 @@ def main():
                     elif cmd == "/yolo":
                         tools.auto_approve, tools.auto = not tools.auto_approve, False
                         print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))
+                    elif cmd == "/repair":
+                        try:
+                            repair(agent, rest.strip(), screen.run_agent)
+                        except KeyboardInterrupt:
+                            print(yellow("\nInterrupted. /repair stopped."))
+                        except RuntimeError as e:
+                            print(red(f"Model error: {e}"))
                     elif cmd == "/plan":
                         tools.plan = not tools.plan
                         print(dim("Plan mode on: the model can read and search but not change anything, and will "
