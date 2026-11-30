@@ -1621,7 +1621,7 @@ class Agent:
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
-                    return False if verify else None
+                    return False
                 print(dim("  └ model returned an empty reply; retrying"))
                 retry_prompt = ("Your previous reply was empty. Continue the original request. "
                                 "Send the tool call now if you need to act, or give your final answer.")
