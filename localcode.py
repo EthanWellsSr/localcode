@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -51,6 +52,7 @@ NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 MAX_TOOL_OUTPUT = 24000
+BASH_TIMEOUT, MAX_BASH_TIMEOUT = 120, 600  # seconds; the model may ask for longer, up to the maximum
 COMMAND_OUTPUT_BUDGET = 10000  # chars of shell output sent to the model; the start and the end are kept
 READ_BUDGET = 12000  # chars per read_file call
 READ_FILES_BUDGET = 24000  # chars per read_files call
@@ -200,6 +202,40 @@ def page_text(body, content_type, url):
 
 
 # ---------------------------------------------------------------- tools
+
+
+def run_process(command, cwd, timeout, shell=False):
+    """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
+
+    Returns (exit code, or None when it timed out, and the combined stdout and stderr so far).
+    """
+    proc = subprocess.Popen(command, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+
+    def kill_group():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, output
+    except subprocess.TimeoutExpired:
+        kill_group()
+        try:
+            output, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # a process that left the group still holds the output pipe
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
+            output = ""
+        return None, output or ""
+    except BaseException:
+        kill_group()  # in its own session, the command doesn't get the terminal's Ctrl-C
+        proc.kill()
+        proc.wait()
+        raise
 
 
 def clip_output(text, limit):
@@ -716,7 +752,7 @@ class Tools:
         return (result[:MAX_TOOL_OUTPUT] + "\n... diff truncated; call diff with a narrower path.") \
             if len(result) > MAX_TOOL_OUTPUT else result
 
-    def bash(self, command, timeout=120, *, model=None):
+    def bash(self, command, timeout=BASH_TIMEOUT, *, model=None):
         print(dim(f"  $ {command}"))
         if not self.confirm("bash", "", safe=self.auto and is_safe_command(command, self.root, self.request)):
             return "User denied the command."
@@ -733,12 +769,16 @@ class Tools:
                             for p in cmd_parts[2:])):
                 cmd_parts += ["--trailer", f"Assisted-by: localcode ({model})"]
                 command = " ".join(shlex.quote(p) for p in cmd_parts)
-            r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
-                               text=True, timeout=int(timeout or 120))
-            out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
-            return f"exit code {r.returncode}\n{out}" if out else f"exit code {r.returncode}"
-        except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {timeout}s"
+            try:
+                timeout = max(1, min(MAX_BASH_TIMEOUT, int(timeout or BASH_TIMEOUT)))
+            except (TypeError, ValueError):
+                timeout = BASH_TIMEOUT
+            code, out = run_process(command, self.root, timeout, shell=True)
+            out = out.strip()
+            status = f"exit code {code}" if code is not None else f"Error: command timed out after {timeout}s"
+            return f"{status}\n{out}" if out else status
+        except OSError as e:
+            return f"Error: couldn't run the command: {e}"
 
     def web_fetch(self, url, start=0):
         url = (url or "").strip()
@@ -1188,18 +1228,17 @@ class Agent:
             label = shlex.join(command)
             print(cyan(f"● Check {label}"))
             try:
-                result = subprocess.run(command, cwd=self.tools.root, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        errors="replace", timeout=120)
-                if result.returncode == 0:
+                code, output = run_process(command, self.tools.root, 120)
+                if code == 0:
                     print(green("  ✓ passed"))
                     continue
-                output = result.stdout.strip()
-                if len(output) > 3000:
-                    output = output[:2000] + "\n...\n" + output[-1000:]
-                failure = f"exit code {result.returncode}\n{output}".strip()
-            except subprocess.TimeoutExpired:
-                failure = "timed out after 120 seconds"
+                if code is None:
+                    failure = "timed out after 120 seconds"
+                else:
+                    output = output.strip()
+                    if len(output) > 3000:
+                        output = output[:2000] + "\n...\n" + output[-1000:]
+                    failure = f"exit code {code}\n{output}".strip()
             except OSError as error:
                 failure = f"could not run: {error}"
             print(yellow(f"  └ {failure}"))
@@ -1474,15 +1513,8 @@ def run_bang_command(text, cwd):
         return ""
     print(cyan("$ " + command))
     try:
-        result = subprocess.run(command, shell=True, cwd=str(cwd), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, timeout=60)
-        output = result.stdout
-        status = f"exit code {result.returncode}"
-    except subprocess.TimeoutExpired as e:
-        output = e.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        status = "timed out after 60 seconds"
+        code, output = run_process(command, str(cwd), 60, shell=True)
+        status = f"exit code {code}" if code is not None else "timed out after 60 seconds"
     except OSError as e:
         output, status = "", f"could not run command: {e}"
     output = clip_output(output, COMMAND_OUTPUT_BUDGET)
