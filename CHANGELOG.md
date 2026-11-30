@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.3.0 — 2026-11-30
+
+- Add `/handoff [path]`: the model writes `handoff.md` with the goal, status, what's done, next steps, decisions, how to verify and open questions, so another session or model can continue the work. The welcome screen mentions a project's `handoff.md`.
+
 ## v1.2.0 — 2026-11-30
 
 - `/model` offers the picked model's thinking levels, asked live from Ollama: low, medium and high effort for gpt-oss, on and off for other thinking models, or the model's default. The level is saved per model; set it directly with `/model <name> <level>` or for one run with `--think`.
