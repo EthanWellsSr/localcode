@@ -701,7 +701,7 @@ class Tools:
         return (result[:MAX_TOOL_OUTPUT] + "\n... diff truncated; call diff with a narrower path.") \
             if len(result) > MAX_TOOL_OUTPUT else result
 
-    def bash(self, command, timeout=120):
+    def bash(self, command, timeout=120, *, model=None):
         print(dim(f"  $ {command}"))
         if not self.confirm("bash", "", safe=self.auto and is_safe_command(command, self.root, self.request)):
             return "User denied the command."
@@ -713,11 +713,10 @@ class Tools:
             except ValueError:
                 cmd_parts = []
             plain = not any(ch in command for ch in "&|;<>`$\n")
-            if (plain and len(cmd_parts) >= 2 and cmd_parts[:2] == ["git", "commit"]
+            if (model and plain and len(cmd_parts) >= 2 and cmd_parts[:2] == ["git", "commit"]
                     and any(p in ("-m", "--message") or p.startswith(("--message=", "-m"))
                             for p in cmd_parts[2:])):
-                model = load_state().get("model") or DEFAULT_MODEL
-                cmd_parts += ["-m", f"Assisted-by: localcode ({model})"]
+                cmd_parts += ["--trailer", f"Assisted-by: localcode ({model})"]
                 command = " ".join(shlex.quote(p) for p in cmd_parts)
             r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
                                text=True, timeout=int(timeout or 120))
@@ -770,7 +769,7 @@ class Tools:
             out += f"\n\n... ({len(text) - end} more chars; call web_fetch with start={end} to continue)"
         return out
 
-    def call(self, name, args):
+    def call(self, name, args, *, model=None):
         fn = getattr(self, name, None)
         if name not in TOOL_NAMES or fn is None:
             return f"Error: unknown tool {name}. Available: {', '.join(TOOL_NAMES)}"
@@ -780,6 +779,8 @@ class Tools:
                 name == "bash" and is_safe_command(str(args.get("command", "")), self.root, read_only=True))):
             return PLAN_REFUSAL
         try:
+            if name == "bash":
+                return self.bash(**args, model=model)
             return fn(**args)
         except TypeError as e:
             return f"Error: bad arguments for {name}: {e}"
@@ -1204,6 +1205,7 @@ class Agent:
         changed = False
         repairing = False
         for _ in range(MAX_STEPS):
+            model = self.model
             verify = bool(self.checks and changed and not self.tools.plan)
             content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
             if not tool_calls and not content.strip():
@@ -1258,7 +1260,7 @@ class Agent:
                                     if k not in ("content", "old_string", "new_string", "files")) \
                     if isinstance(args, dict) else "invalid arguments"
                 print(cyan(f"● {name}") + dim(f"({preview})"))
-                result = str(self.tools.call(name, args))
+                result = str(self.tools.call(name, args, model=model))
                 changed = changed or (
                     name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
@@ -2432,8 +2434,6 @@ def main():
         if not model:
             return
         save_state(model=model)
-        with open(".localcode_model", "w") as f:
-            f.write(model)
 
     tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
     agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks)
