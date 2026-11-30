@@ -51,6 +51,7 @@ NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 MAX_TOOL_OUTPUT = 24000
+COMMAND_OUTPUT_BUDGET = 10000  # chars of shell output sent to the model; the start and the end are kept
 READ_BUDGET = 12000  # chars per read_file call
 READ_FILES_BUDGET = 24000  # chars per read_files call
 READ_PAGE_LINES = 80
@@ -199,6 +200,20 @@ def page_text(body, content_type, url):
 
 
 # ---------------------------------------------------------------- tools
+
+
+def clip_output(text, limit):
+    """Keep the start and the end of long output on whole lines; failures and summaries are usually at the end."""
+    if len(text) <= limit:
+        return text
+    head_budget = limit // 3
+    head = text.rfind("\n", 0, head_budget)
+    head = head if head > 0 else head_budget
+    tail = text.find("\n", len(text) - (limit - head_budget))
+    tail = tail + 1 if 0 <= tail < len(text) - 1 else len(text) - (limit - head_budget)
+    return (text[:head] + f"\n... ({tail - head} chars cut from the middle; narrow the command to see them) ...\n"
+            + text[tail:])
+
 
 # What /auto runs without asking: commands that only read, git queries, and the project's tests.
 SAFE_COMMANDS = {"ls", "pwd", "cd", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat", "du",
@@ -1268,10 +1283,7 @@ class Agent:
                 if (name in ("read_file", "read_files") and not result.startswith("Error:")
                         or name in ("edit_file", "apply_files") and "\n\nCurrent full file " in result):
                     after_read = True
-                if len(result) > MAX_TOOL_OUTPUT:
-                    cut = result.rfind("\n", 0, MAX_TOOL_OUTPUT)
-                    cut = cut if cut > 0 else MAX_TOOL_OUTPUT
-                    result = result[:cut] + f"\n... (output cut off here; {len(result) - cut} more chars not shown)"
+                result = clip_output(result, COMMAND_OUTPUT_BUDGET if name == "bash" else MAX_TOOL_OUTPUT)
                 first = result.splitlines()[0] if result else ""
                 print(dim(f"  └ {first[:120]}" + (f"  (+{result.count(chr(10))} lines)" if "\n" in result else "")))
                 if native:
@@ -1455,10 +1467,7 @@ def run_bang_command(text, cwd):
         status = "timed out after 60 seconds"
     except OSError as e:
         output, status = "", f"could not run command: {e}"
-    if len(output) > MAX_TOOL_OUTPUT:
-        cut = output.rfind("\n", 0, MAX_TOOL_OUTPUT)
-        cut = cut if cut > 0 else MAX_TOOL_OUTPUT
-        output = output[:cut] + f"\n... (output truncated; {len(output) - cut} more characters)"
+    output = clip_output(output, COMMAND_OUTPUT_BUDGET)
     if output:
         print(output, end="" if output.endswith("\n") else "\n")
     print(dim(f"[{status}]"))
