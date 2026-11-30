@@ -666,6 +666,9 @@ class Tools:
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} does not exist. Use write_file to create it."
+        if not old_string:
+            return ("Error: old_string is empty, so there is nothing to find. To add text, put a nearby line in "
+                    "old_string and that line plus the new text in new_string. No changes made.")
         data = p.read_bytes()
         try:
             text = data.decode()
