@@ -721,8 +721,11 @@ class Tools:
 
     def glob(self, pattern, path="."):
         base = self.resolve(path)
+        # fnmatch's **/ needs at least one directory; in glob patterns it also matches none (src/**/*.ts: src/a.ts).
+        patterns = {pattern, pattern.replace("**/", "")}
         hits = [self.rel(f) for f in self._walk(base)
-                if fnmatch.fnmatch(str(f.relative_to(base)), pattern) or fnmatch.fnmatch(f.name, pattern)]
+                if any(fnmatch.fnmatch(str(f.relative_to(base)), p) for p in patterns)
+                or fnmatch.fnmatch(f.name, pattern)]
         hits.sort()
         return "\n".join(hits[:200]) + (f"\n... {len(hits)} matches total" if len(hits) > 200 else "") if hits else "No matches"
 
