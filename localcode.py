@@ -50,6 +50,7 @@ DEFAULT_MODEL = "gpt-oss:20b"
 VERSION = "1.0.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
+REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 MAX_TOOL_OUTPUT = 24000
 BASH_TIMEOUT, MAX_BASH_TIMEOUT = 120, 600  # seconds; the model may ask for longer, up to the maximum
@@ -309,6 +310,10 @@ PLAN_REFUSAL = ("Not run: plan mode is on, so you can only read and search. Repl
 PLAN_NOTE = ("Plan mode is on: you can read files, search and run read-only commands, but nothing that changes "
              "anything. Look around as needed, then reply with what you understood and your plan, and wait.")
 PLAN_OFF_NOTE = "Plan mode is off now: you can make changes, with the user's usual approvals."
+REPEAT_NOTE = ("Not run: you already made this exact call {count} times with no file changes in between, so the "
+               "result would be the same. Use what you have, try a different approach, or give your final answer "
+               "and say what is blocking you.")
+REPEAT_STOP = "Not run: localcode stopped the task because the same tool calls kept repeating."
 
 
 def is_safe_command(command, root, request="", read_only=False):
@@ -1296,6 +1301,7 @@ class Agent:
             self.request_context += ("\n\nThe user configured checks that localcode will run after your edits. "
                                      "Inspect the actual diff and check the original requirements before finishing.")
         nudged = False
+        repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
         retry_prompt = None
         after_read = False
         changed = False
@@ -1352,7 +1358,19 @@ class Agent:
                                     if k not in ("content", "old_string", "new_string", "files")) \
                     if isinstance(args, dict) else "invalid arguments"
                 print(cyan(f"● {name}") + dim(f"({preview})"))
-                result = error or str(self.tools.call(name, args, model=model))
+                signature = json.dumps([name, args], sort_keys=True, default=str)
+                repeats[signature] = repeats.get(signature, 0) + 1
+                if looping:
+                    result = REPEAT_STOP
+                elif repeats[signature] >= REPEAT_LIMIT:
+                    looping = warned
+                    result = REPEAT_STOP if warned else REPEAT_NOTE.format(count=repeats[signature] - 1)
+                    warned = True
+                else:
+                    result = error or str(self.tools.call(name, args, model=model))
+                if name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied ")):
+                    repeats.clear()
+                    warned = False
                 changed = changed or (
                     name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
@@ -1367,10 +1385,13 @@ class Agent:
                     self.messages.append({"role": "tool", "content": result, "tool_name": name})
                 else:
                     self.messages.append({"role": "user", "content": f"Tool result for {name}:\n{result}"})
+            if looping:
+                print(yellow("Stopped: the model kept repeating the same tool call."))
+                return False
         print(yellow(f"Stopped after {MAX_STEPS} steps."))
         if self.checks and changed and not self.tools.plan:
             print(yellow("Verification did not complete."))
-            return False
+        return False
 
 
 # ---------------------------------------------------------------- REPL
