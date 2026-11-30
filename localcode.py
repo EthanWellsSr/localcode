@@ -37,6 +37,9 @@ from pathlib import Path
 
 # Editable console-script installs may expose only this module on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from localcode_os import (
+    SHELL_NAME, WINDOWS, copy_windows_clipboard, key_ready, on_resize, raw_keys, read_keys, start_process,
+)
 from localcode_ui import (
     USE_COLOR, MarkdownStream, Spinner, StreamPrinter, TerminalWriter, abbreviate, bold,
     c, char_width, clip_ansi, cyan, dim, green, pick, print_diff, prompt, red,
@@ -206,31 +209,24 @@ def page_text(body, content_type, url):
 # ---------------------------------------------------------------- tools
 
 
-SHELL = shutil.which("bash")  # shell commands run in bash, as the bash tool tells the model; else /bin/sh
-
-
-BACKGROUND_GROUPS = set()  # process groups whose commands left jobs running; stopped when localcode exits
+BACKGROUND_TREES = set()  # commands that left jobs running; stopped when localcode exits
 
 
 @atexit.register
 def stop_background():
-    for group in BACKGROUND_GROUPS:
-        try:
-            os.killpg(group, signal.SIGTERM)
-        except OSError:
-            pass
+    for tree in BACKGROUND_TREES:
+        tree.terminate()
 
 
 def run_process(command, cwd, timeout, shell=False):
-    """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
+    """Run a command without stdin as its own process tree, killing the whole tree on timeout or Ctrl-C.
 
     Returns (exit code, or None when it timed out, and the combined stdout and stderr so far). When the command
     exits but leaves background jobs running (a dev server started with &), it returns right away with a note;
-    those jobs keep running until localcode exits, and their later output is discarded.
+    those jobs keep running until localcode exits, and their later output is discarded. Shell commands run in
+    the shell localcode_os.find_shell() picks: bash, or on Windows without Git Bash, PowerShell.
     """
-    proc = subprocess.Popen(command, shell=shell, executable=SHELL if shell else None, cwd=cwd,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+    proc, tree = start_process(command, cwd, shell=shell)
     chunks, collecting, closed = [], [True], threading.Event()
 
     def drain():
@@ -252,33 +248,33 @@ def run_process(command, cwd, timeout, shell=False):
         collecting[0] = False
         return b"".join(chunks).decode(errors="replace")
 
-    def kill_group():
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-
     threading.Thread(target=drain, daemon=True).start()
     try:
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            kill_group()
-            closed.wait(5)  # a process that left the group may still hold the pipe; keep what arrived
+            tree.kill()
+            closed.wait(5)  # a process that left the tree may still hold the pipe; keep what arrived
             proc.wait()
+            tree.close()
             return None, output()
         if closed.wait(1):
+            if tree.running():  # Windows: something detached from the pipe is still in the job
+                BACKGROUND_TREES.add(tree)
+            else:
+                tree.close()
             return code, output()
         # The command is done, but something it started in the background still holds the output pipe.
-        BACKGROUND_GROUPS.add(proc.pid)
+        BACKGROUND_TREES.add(tree)
         text = output()
         return code, (text + ("" if text.endswith("\n") or not text else "\n")
                       + "[localcode: the command exited, but jobs it started in the background are still running; "
                         "they stop when localcode exits]\n")
     except BaseException:
-        kill_group()  # in its own session, the command doesn't get the terminal's Ctrl-C
+        tree.kill()  # in its own session or process group, the command doesn't get the terminal's Ctrl-C
         proc.kill()
         proc.wait()
+        tree.close()
         raise
 
 
@@ -402,7 +398,8 @@ def _arg_paths(arg):
 
 def _safe_simple_command(cmd, root, request="", read_only=False):
     for value in (v for arg in cmd[1:] for v in _arg_paths(arg)):
-        if value.startswith(("/", "~")) or ".." in Path(value).parts:
+        # Drive-letter paths (C:/Users) are absolute on Windows; backslashes already make the command ask.
+        if value.startswith(("/", "~")) or re.match(r"[A-Za-z]:", value) or ".." in Path(value).parts:
             try:
                 (root / os.path.expanduser(value)).resolve().relative_to(root)
             except ValueError:
@@ -537,21 +534,14 @@ class Tools:
 
     def _read_key(self):
         """Read one keypress in raw mode, including a whole escape sequence."""
-        import select
-        import termios
-        import tty
         fd = sys.stdin.fileno()
-        saved = termios.tcgetattr(fd)
-        try:
-            tty.setraw(fd)
-            data = os.read(fd, 1)
+        with raw_keys(fd, setraw=True):
+            data = read_keys(fd, 1)
             if data == b"\x1b":
-                while select.select([fd], [], [], 0.05)[0]:
-                    data += os.read(fd, 16)
+                while key_ready(fd, 0.05):
+                    data += read_keys(fd, 16)
                     if data[-1:].isalpha() or data[-1:] == b"~":
                         break
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         return data.decode("utf-8", errors="replace")
 
     # each tool returns a string that is fed back to the model
@@ -849,7 +839,7 @@ class Tools:
                                   cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             base, against = "HEAD", "HEAD"
             if head.returncode:
-                empty = subprocess.run(["git", "hash-object", "-t", "tree", "/dev/null"],
+                empty = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], input="",
                                        cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
                 base, against = empty.stdout.strip(), "an empty tree (no commits yet)"
             changes = subprocess.run(
@@ -975,6 +965,11 @@ def schema(name, desc, props, required):
             "parameters": {"type": "object", "properties": props, "required": required}}}
 
 
+SHELL_LABEL = {"bash": "bash", "sh": "POSIX sh", "powershell": "PowerShell", "cmd": "Windows cmd"}[SHELL_NAME]
+SHELL_DESCRIPTION = SHELL_LABEL + (" (Git Bash on Windows: use Unix commands and forward-slash paths)"
+                                   if WINDOWS and SHELL_NAME == "bash" else
+                                   " (Git Bash isn't installed, so use PowerShell syntax)" if SHELL_NAME == "powershell"
+                                   else "")
 S = {"type": "string"}
 TOOL_SCHEMAS = [
     schema("read_file", "Read numbered source lines. For a search hit, set offset and limit to read just "
@@ -1008,7 +1003,7 @@ TOOL_SCHEMAS = [
     schema("diff", "Show Git status and tracked changes compared with HEAD. Untracked file names are listed; "
            "use read_file to inspect their contents. Use this to understand project changes.",
            {"path": {"type": "string", "description": "project-relative file or directory; defaults to the project"}}, []),
-    schema("bash", "Run a bash command in the project directory. Use for tests, git, builds.",
+    schema("bash", f"Run a {SHELL_LABEL} command in the project directory. Use for tests, git, builds.",
            {"command": S, "timeout": {"type": "integer"}}, ["command"]),
     schema("web_fetch", "Fetch a web page (http or https) and return its readable text, for docs, API "
            "references, changelogs or issues. Long pages come back in parts; the result says which start "
@@ -1092,8 +1087,9 @@ def system_prompt(root):
     git = ""
     if (root / ".git").exists():
         try:
-            git = subprocess.run("git status --short --branch | head -20", shell=True, cwd=root,
-                                 capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout
+            status = subprocess.run(["git", "status", "--short", "--branch"], cwd=root,
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout
+            git = "".join(status.splitlines(keepends=True)[:20])
         except Exception:
             pass
     try:
@@ -1105,6 +1101,7 @@ def system_prompt(root):
 
 Working directory: {root}
 Platform: {sys.platform}
+Shell for the bash tool: {SHELL_DESCRIPTION}
 
 Top-level files:
 {listing}
@@ -2171,6 +2168,12 @@ def copy_reply(agent):
                   and not m.get("tool_calls") and not parse_text_tool_calls(m["content"])), None)
     if reply is None:
         raise ValueError("No reply to copy yet. Ask the model a question first.")
+    if WINDOWS:
+        try:
+            copy_windows_clipboard(reply)
+        except OSError as error:
+            raise ValueError(f"Couldn't copy: {error}. Use /export instead.") from None
+        return
     candidates = [["pbcopy"]] if sys.platform == "darwin" else [
         ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
     command = next((c for c in candidates if shutil.which(c[0])), None)
@@ -2353,11 +2356,7 @@ class Screen:
         self.raw = TerminalWriter(sys.stdout)
         self.rec = sys.stdout = Transcript(self.raw, self)
         atexit.register(self.stop)
-        try:
-            import signal
-            self.resize_handler = signal.signal(signal.SIGWINCH, lambda *_: self.on_resize())
-        except (ImportError, AttributeError, ValueError):
-            pass
+        self.resize_handler = on_resize(self.on_resize)  # returns the function that stops the notices
         # Alternate screen (the earlier terminal output stays out of view and comes back on exit),
         # plus mouse reporting so the wheel scrolls the conversation.
         self._w("\033[?1049h\033[?1000h\033[?1006h")
@@ -2469,10 +2468,9 @@ class Screen:
 
     def read_busy_keys(self, timeout):
         """Keys typed during a run, from raw input; an unfinished escape sequence waits for the rest."""
-        import select
-        if not select.select([self.busy_fd], [], [], timeout)[0]:
+        if not key_ready(self.busy_fd, timeout):
             return []
-        chunk = os.read(self.busy_fd, 4096)
+        chunk = read_keys(self.busy_fd)
         if not chunk:
             raise EOFError
         self.busy_pending += chunk.decode("utf-8", errors="replace")
@@ -2561,15 +2559,9 @@ class Screen:
         """Keep wheel/page input out of terminal echo while the model and tools run."""
         if not self.active:
             return self.agent.run(text, request)
-        import termios
-
         self.busy_fd = sys.stdin.fileno()
-        self.busy_saved = termios.tcgetattr(self.busy_fd)
-        self.busy_raw = termios.tcgetattr(self.busy_fd)
-        # Keep ISIG: Ctrl-C still interrupts the model on the main thread.
-        self.busy_raw[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
-        self.busy_raw[0] &= ~(termios.IXON | termios.ICRNL)
-        self.busy_raw[6][termios.VMIN], self.busy_raw[6][termios.VTIME] = 1, 0
+        # Keys without echo, but Ctrl-C still interrupts the model on the main thread.
+        busy_keys = raw_keys(self.busy_fd, interrupt=True)
         done = threading.Event()
 
         def read_scroll():
@@ -2591,7 +2583,7 @@ class Screen:
         self.prompt_waiting.clear()  # an interrupted prompt may have left it set
         self.busy_pending = ""
         self.busy = True
-        termios.tcsetattr(self.busy_fd, termios.TCSADRAIN, self.busy_raw)
+        busy_keys.__enter__()
         self._w("\033[?25l")  # nothing to type while the model works; the cursor would sit in the output
         try:
             thread.start()
@@ -2600,7 +2592,7 @@ class Screen:
             done.set()
             if thread.ident is not None:
                 thread.join()
-            termios.tcsetattr(self.busy_fd, termios.TCSADRAIN, self.busy_saved)
+            busy_keys.__exit__(None, None, None)
             self.busy = False
             with self.lock:
                 self.offset = 0
@@ -2756,15 +2748,9 @@ class Screen:
     def read_line(self):
         """Read one entry in the pinned prompt row, then echo it into the transcript."""
         import codecs
-        import select
-        import termios
 
         fd = sys.stdin.fileno()
-        saved_tty = termios.tcgetattr(fd)
-        raw = termios.tcgetattr(fd)
-        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
-        raw[0] &= ~(termios.IXON | termios.ICRNL)
-        raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+        editor_keys = raw_keys(fd)  # Ctrl-C arrives as a key: it clears the line or quits
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         self.buf, self.pos, self.sel, self.menu_closed, self.in_paste = [], 0, 0, False, False
@@ -2778,20 +2764,20 @@ class Screen:
         # Restore the previous keyboard mode when leaving the editor.
         self._w("\033[>1u")
         self.reading = True
-        termios.tcsetattr(fd, termios.TCSADRAIN, raw)
+        editor_keys.__enter__()
         self._w("\033[?2004h")  # bracketed paste; also signals that input is ready
         result = None
         pending = ""
         try:
             items = self.render()
             while result is None:
-                chunk = os.read(fd, 4096)
+                chunk = read_keys(fd)
                 if not chunk:
                     result = EOFError()
                     break
                 data = pending + decoder.decode(chunk)
                 pending = ""
-                if data == "\x1b" and select.select([fd], [], [], 0.03)[0]:
+                if data == "\x1b" and key_ready(fd, 0.03):
                     pending = data  # the rest of an escape sequence is on its way
                     continue
                 i = 0
@@ -2822,7 +2808,7 @@ class Screen:
                             hist_i, draft = self._history_step(key, hist_i, draft)
                         items = self.render()
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved_tty)
+            editor_keys.__exit__(None, None, None)
             self.reading = False
             self.offset = 0
             self.extra = 0
@@ -3010,8 +2996,7 @@ class Screen:
         self.active = False
         sys.stdout = getattr(self.raw, "stream", self.raw)
         if self.resize_handler is not None:
-            import signal
-            signal.signal(signal.SIGWINCH, self.resize_handler)
+            self.resize_handler()
             self.resize_handler = None
         try:
             EDITOR_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -3058,7 +3043,7 @@ def main():
         installed = list_models()
     except (urllib.error.URLError, OSError):
         sys.exit(red(f"Can't reach Ollama at {OLLAMA_HOST}.") +
-                 "\nOpen the Ollama app on your Mac, or run `ollama serve`." +
+                 "\nOpen the Ollama app, or run `ollama serve`." +
                  "\nFor another server, set OLLAMA_HOST to its address.")
     if not installed:
         sys.exit(red(f"No models installed. Try `ollama pull {DEFAULT_MODEL}`."))

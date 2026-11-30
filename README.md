@@ -20,6 +20,12 @@ That adds a `localcode` command you can run from any folder. `-e` keeps it point
 
 If your shell can't find `localcode` after installing, pip's script folder isn't on your PATH; `python3 -m pip show -f localcode` shows where it went.
 
+### Windows
+
+localcode runs on Windows 10 and later, in Windows Terminal or the classic console. Install [Git for Windows](https://git-scm.com/download/win) too: localcode uses its Git Bash for shell commands, so the model's bash commands work as on macOS and Linux. Without Git Bash it falls back to PowerShell and tells the model to use PowerShell syntax; WSL's `bash.exe` is never used, because it runs inside Linux where your project's paths don't match. Use `py -m pip install -e .` if `pip3` isn't on your PATH.
+
+Commands run in a Windows job object, so a timeout, Ctrl-C or quitting stops everything a command started. Pasting several lines at once is recognized as a paste, not as Enter. `/copy` uses the Windows clipboard.
+
 ## Run
 
 ```bash
@@ -102,7 +108,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/model` | Open the model picker, then the thinking level when the model has one; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
-| `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS) |
+| `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS, the system clipboard on Windows) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
 | `/clear` | Start a fresh conversation (re-reads `AGENTS.md`) |
 | `/handoff [path]` | Have the model write `handoff.md` (or `path`) so another session can pick up the work |
@@ -135,7 +141,7 @@ Shift+Enter uses the terminal’s [extended keyboard protocol](https://sw.kovidg
 
 Use Ctrl-R to find a previous prompt by a few words. Select it, revise it in the composer, then press Enter when ready. Cancelling keeps your current draft. In `--plain` mode, `/history` offers numbered selection and prints the chosen prompt for copying; readline also provides your shell's usual history search.
 
-After a useful reply, `/copy` puts its original Markdown on the Mac clipboard, including code fences. On Linux it tries `wl-copy`, `xclip`, or `xsel` if installed. If the terminal has no clipboard access, it points you to `/export`.
+After a useful reply, `/copy` puts its original Markdown on the Mac clipboard, including code fences. On Linux it tries `wl-copy`, `xclip`, or `xsel` if installed; on Windows it uses the system clipboard. If the terminal has no clipboard access, it points you to `/export`.
 
 Use `/export notes.md` to keep the conversation in your project, or `/export` for a timestamped filename. Export includes user messages and assistant replies without internal instructions, tool-call payloads, or file contents returned by tools. It creates a new file and never overwrites one. These commands do not make model requests or change the current context.
 
