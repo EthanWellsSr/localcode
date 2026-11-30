@@ -206,13 +206,17 @@ def page_text(body, content_type, url):
 # ---------------------------------------------------------------- tools
 
 
+SHELL = shutil.which("bash")  # shell commands run in bash, as the bash tool tells the model; else /bin/sh
+
+
 def run_process(command, cwd, timeout, shell=False):
     """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
 
     Returns (exit code, or None when it timed out, and the combined stdout and stderr so far).
     """
-    proc = subprocess.Popen(command, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    proc = subprocess.Popen(command, shell=shell, executable=SHELL if shell else None, cwd=cwd,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            errors="replace", start_new_session=True)
 
     def kill_group():
         try:
@@ -925,7 +929,7 @@ TOOL_SCHEMAS = [
     schema("diff", "Show Git status and tracked changes compared with HEAD. Untracked file names are listed; "
            "use read_file to inspect their contents. Use this to understand project changes.",
            {"path": {"type": "string", "description": "project-relative file or directory; defaults to the project"}}, []),
-    schema("bash", "Run a shell command in the project directory (zsh/bash). Use for tests, git, builds.",
+    schema("bash", "Run a bash command in the project directory. Use for tests, git, builds.",
            {"command": S, "timeout": {"type": "integer"}}, ["command"]),
     schema("web_fetch", "Fetch a web page (http or https) and return its readable text, for docs, API "
            "references, changelogs or issues. Long pages come back in parts; the result says which start "
