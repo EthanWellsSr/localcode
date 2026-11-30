@@ -2,6 +2,13 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.6.0 — 2026-11-30
+
+- Install with one line: `curl -fsSL https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.sh | sh` on macOS and Linux, `irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | iex` on Windows. No pip or virtual environment; the installer asks before installing Ollama.
+- `localcode --update` updates an install.
+- On first run, localcode offers to start Ollama when it isn't running and to download `gpt-oss:20b` when no model is installed.
+- Document installing on Ubuntu.
+
 ## v1.5.0 — 2026-11-30
 
 - Run on Windows 10 and later, full-screen and plain: shell commands use Git Bash (never WSL), or PowerShell without it; commands run in a job object so timeouts, Ctrl-C and quitting stop everything they started; console keys, the mouse wheel, pastes and resizes work; `/copy` uses the Windows clipboard.
