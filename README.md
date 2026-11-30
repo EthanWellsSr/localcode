@@ -156,7 +156,18 @@ On startup, localcode looks for `AGENTS.md` (any capitalization) in the project 
 
 ### Thinking levels
 
-When the model you pick in `/model` can think, a second picker sets how much. localcode asks Ollama which models can think, so the choices match the model: gpt-oss offers low, medium and high effort, other thinking models offer on and off, and every model offers its own default. Models that can't think skip the second picker. The level is saved per model, shown in the status line and `/status`, and can be set directly with `/model gpt-oss:20b high` or, for one run, `--think low`. `--direct-tools` turns thinking off whatever the level.
+When the model you pick in `/model` can think, a second picker sets how much. localcode asks Ollama for the model's own list: Ollama 0.34.3 and later report each model's thinking values and default in `/api/show`, so the choices always match what the model accepts. Examples:
+
+| Model family | Choices | Ollama's default |
+|---|---|---|
+| gpt-oss | low, medium, high effort (can't turn thinking off) | medium |
+| Qwen 3.8 | off, low, medium, extra-high effort | medium |
+| Glimmer | off, low, medium, high, max effort | high |
+| Gemma 4, GLM 4.7, MiMo, Cohere, LFM 3, Laguna, Nemotron 3 Nano, Qwen 3.5 and the thinking variants of Qwen 3, Qwen 3 VL, DeepSeek 3.1 and Cogito | on, off | on |
+| Nemotron 3.5 Nano and Super | on, off, medium | on |
+| Models that always think (OLMo 3 Think) or never do | none: the second picker is skipped | |
+
+On an older Ollama, gpt-oss gets low, medium and high, other thinking models get on and off. The picker marks Ollama's default. The level is saved per model, shown in the status line and `/status`, and can be set directly with `/model gpt-oss:20b high` or, for one run, `--think low`. `--direct-tools` turns thinking off whatever the level.
 
 `--direct-tools` is an opt-in mode for models that describe tool calls in prose or get stuck before sending one. It uses minimal reasoning and zero temperature. After reading source files, the model's next reply must be a JSON tool call or final answer. The flag applies to the launch, so you can run Gemma separately from your usual GPT-OSS session.
 

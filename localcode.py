@@ -1358,7 +1358,7 @@ class Agent:
         self.model = model
         self.tools = tools
         self.direct_tools = direct_tools
-        self.think = None  # thinking level from /model (a THINK_VALUES key), or None for the model's default
+        self.think = None  # thinking level from /model ("on", "off" or a named level), or None for the default
         self.checks = checks
         self.show_stats = True
         self.reset()
@@ -1476,7 +1476,7 @@ class Agent:
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX}}
         if self.think and not self.direct_tools:
-            payload["think"] = THINK_VALUES[self.think]
+            payload["think"] = think_value(self.think)
         if self.direct_tools:
             payload["think"] = False
             payload["options"]["temperature"] = 0
@@ -1775,25 +1775,46 @@ def model_details():
 
 
 
-THINK_VALUES = {"low": "low", "medium": "medium", "high": "high", "on": True, "off": False}
-THINK_LABELS = {"low": "Low effort · fastest replies", "medium": "Medium effort",
-                "high": "High effort · slowest, most thorough", "on": "Thinking on", "off": "Thinking off · faster replies"}
+def think_value(level):
+    """The think value Ollama takes for a level name: on/off are booleans, other levels are sent as named."""
+    return {"on": True, "off": False}.get(level, level)
+
+
+def think_label(level, options):
+    """How a level reads in the picker: effort levels say which end is fastest and which most thorough."""
+    if level in ("on", "off"):
+        return "Thinking on" if level == "on" else "Thinking off · fastest replies"
+    named = [o for o in options if o not in ("on", "off")]
+    fastest = named and level == named[0] and "off" not in options and len(named) > 1
+    hint = " · fastest" if fastest else " · slowest, most thorough" if len(named) > 1 and level == named[-1] else ""
+    name = {"xhigh": "Extra-high", "none": "No"}.get(level, level.capitalize())
+    return f"{name} effort{hint}"
 
 
 def thinking_options(model):
-    """The thinking levels Ollama offers for a model, asked live: [] when it can't think.
+    """The thinking levels a model offers, asked live from Ollama: (levels, default level or None).
 
-    Ollama lists "thinking" among a model's capabilities. gpt-oss takes an effort level (low, medium, high);
-    other thinking models turn it on or off."""
+    Ollama 0.34.3 and later report them in /api/show as thinking: {values, default}, per model (gpt-oss:
+    low/medium/high; Qwen 3.8: off/low/medium/xhigh; Gemma 4, GLM, DeepSeek and others: on/off). Older servers
+    only list a "thinking" capability: there gpt-oss takes effort levels and other thinking models on or off.
+    A model with one fixed setting has nothing to choose, so it gets no levels."""
     try:
         info = ollama("/api/show", {"model": model})
     except (urllib.error.URLError, OSError, ValueError):
-        return []
+        return [], None
+    reported = info.get("thinking")
+    if isinstance(reported, dict) and isinstance(reported.get("values"), list):
+        names = {True: "on", False: "off"}
+        levels = [names.get(v, v) if isinstance(v, bool) else v for v in reported["values"]
+                  if isinstance(v, (bool, str)) and v != ""]
+        default = reported.get("default")
+        default = names.get(default, default) if isinstance(default, (bool, str)) else None
+        return (levels, default) if len(levels) > 1 else ([], None)
     if "thinking" not in info.get("capabilities", []):
-        return []
+        return [], None
     if info.get("model_info", {}).get("general.architecture") == "gptoss":
-        return ["low", "medium", "high"]
-    return ["on", "off"]
+        return ["low", "medium", "high"], "medium"
+    return ["on", "off"], None
 
 
 def saved_thinking(model, options):
@@ -1807,18 +1828,18 @@ def save_thinking(model, level):
     save_state(thinking={**levels, **({model: level} if level else {})})
 
 
-def pick_thinking(model, current, options, chooser=pick):
+def pick_thinking(model, current, options, default=None, chooser=pick):
     """Choose a thinking level from options. Returns (chosen, level); level None means the model's default."""
     choices = [None] + options
-    rows = [("Model default" if c is None else THINK_LABELS[c]) + ("  (current)" if c == current else "")
-            for c in choices]
+    rows = [("Model default" + (f" ({think_label(default, options).split(' · ')[0].lower()})" if default else "")
+             if c is None else think_label(c, options)) + ("  (current)" if c == current else "") for c in choices]
     i = chooser(rows, choices.index(current) if current in choices else 0,
                 f"Thinking level for {model} · Esc keeps the current one")
     return (False, current) if i is None else (True, choices[i])
 
 
 def thinking_label(agent):
-    return THINK_LABELS[agent.think].split(" · ")[0] if agent.think else "Model default"
+    return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
 def pick_model(current, chooser=pick):
@@ -3006,7 +3027,8 @@ def main():
     ap.add_argument("--check", action="append", default=[], metavar="COMMAND",
                     help="run a selected verification command after edits (repeatable, without a shell)")
     ap.add_argument("--think", type=str.lower, metavar="LEVEL",
-                    help="thinking level if the model offers one: low, medium or high (gpt-oss), on or off, or default")
+                    help="thinking level, if the model offers one (/model lists them): on, off, low, medium, high, "
+                         "or default")
     ap.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     args = ap.parse_args()
     root = Path(args.cwd).expanduser().resolve()
@@ -3040,11 +3062,11 @@ def main():
 
     tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
     agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks)
-    options = thinking_options(model)
+    options, _ = thinking_options(model)
     if args.think and args.think != "default":
         if args.think not in options:
             sys.exit(red(f"{model} doesn't offer thinking level {args.think}.") + (
-                f" It offers: {', '.join(['default'] + options)}." if options else " It has no thinking levels in Ollama."))
+                f" It offers: {', '.join(['default'] + options)}." if options else " It has no thinking levels to choose in Ollama."))
         agent.think = args.think
     elif not args.think:
         agent.think = saved_thinking(model, options)
@@ -3115,11 +3137,11 @@ def main():
                         elif name not in list_models():
                             print(red(f"{name} isn't installed.") + dim(" Run /model to pick from the installed ones."))
                             continue
-                        options = thinking_options(name)
+                        options, default = thinking_options(name)
                         if level and level != "default" and level not in options:
                             print(red(f"{name} doesn't offer thinking level {level}.") + dim(
                                 f" It offers: {', '.join(['default'] + options)}." if options
-                                else " It has no thinking levels in Ollama."))
+                                else " It has no thinking levels to choose in Ollama."))
                             continue
                         if name != agent.model:
                             agent.model = name
@@ -3130,14 +3152,14 @@ def main():
                             agent.think = None if level == "default" else level
                             save_thinking(name, agent.think)
                         elif options and not rest.strip():
-                            chosen, think = pick_thinking(name, agent.think, options, chooser=chooser)
+                            chosen, think = pick_thinking(name, agent.think, options, default, chooser=chooser)
                             if chosen:
                                 agent.think = think
                                 save_thinking(name, think)
                         if screen.active:
                             screen.draw_header()
                         print(dim("Model: ") + bold(agent.model) + dim(
-                            f" · thinking: {thinking_label(agent)}" if options else " · no thinking levels"))
+                            f" · thinking: {thinking_label(agent)}" if options else " · no thinking levels to choose"))
                     elif cmd == "/yolo":
                         tools.auto_approve, tools.auto = not tools.auto_approve, False
                         print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))
