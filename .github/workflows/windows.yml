@@ -1,0 +1,24 @@
+# Smoke run of localcode's Windows layer on a real Windows machine. Not a unit-test suite (see AGENTS.md):
+# .github/windows_smoke.py prints one PASS/FAIL line per check of the Windows code paths.
+name: Windows smoke
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Version
+        run: python localcode.py --version
+      - name: Smoke run
+        run: python .github/windows_smoke.py

@@ -13,7 +13,7 @@ back to parsing JSON tool calls out of plain text for models that do that.
 import argparse
 import atexit
 from collections import deque
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import fnmatch
 from hashlib import sha256
 from html.parser import HTMLParser
@@ -37,6 +37,9 @@ from pathlib import Path
 
 # Editable console-script installs may expose only this module on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from localcode_os import (
+    SHELL_NAME, WINDOWS, copy_windows_clipboard, key_ready, on_resize, raw_keys, read_keys, start_process,
+)
 from localcode_ui import (
     USE_COLOR, MarkdownStream, Spinner, StreamPrinter, TerminalWriter, abbreviate, bold,
     c, char_width, clip_ansi, cyan, dim, green, pick, print_diff, prompt, red,
@@ -47,7 +50,7 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/"
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
 DEFAULT_MODEL = "gpt-oss:20b"
-VERSION = "1.4.0"
+VERSION = "1.6.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
@@ -184,7 +187,7 @@ def web_context():
                         roots = subprocess.run(
                             ["security", "find-certificate", "-a", "-p",
                              "/System/Library/Keychains/SystemRootCertificates.keychain"],
-                            capture_output=True, text=True, timeout=10).stdout
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=10).stdout
                         if roots:
                             context.load_verify_locations(cadata=roots)
                     except (OSError, subprocess.SubprocessError, ssl.SSLError):
@@ -206,31 +209,24 @@ def page_text(body, content_type, url):
 # ---------------------------------------------------------------- tools
 
 
-SHELL = shutil.which("bash")  # shell commands run in bash, as the bash tool tells the model; else /bin/sh
-
-
-BACKGROUND_GROUPS = set()  # process groups whose commands left jobs running; stopped when localcode exits
+BACKGROUND_TREES = set()  # commands that left jobs running; stopped when localcode exits
 
 
 @atexit.register
 def stop_background():
-    for group in BACKGROUND_GROUPS:
-        try:
-            os.killpg(group, signal.SIGTERM)
-        except OSError:
-            pass
+    for tree in BACKGROUND_TREES:
+        tree.terminate()
 
 
 def run_process(command, cwd, timeout, shell=False):
-    """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
+    """Run a command without stdin as its own process tree, killing the whole tree on timeout or Ctrl-C.
 
     Returns (exit code, or None when it timed out, and the combined stdout and stderr so far). When the command
     exits but leaves background jobs running (a dev server started with &), it returns right away with a note;
-    those jobs keep running until localcode exits, and their later output is discarded.
+    those jobs keep running until localcode exits, and their later output is discarded. Shell commands run in
+    the shell localcode_os.find_shell() picks: bash, or on Windows without Git Bash, PowerShell.
     """
-    proc = subprocess.Popen(command, shell=shell, executable=SHELL if shell else None, cwd=cwd,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+    proc, tree = start_process(command, cwd, shell=shell)
     chunks, collecting, closed = [], [True], threading.Event()
 
     def drain():
@@ -252,33 +248,33 @@ def run_process(command, cwd, timeout, shell=False):
         collecting[0] = False
         return b"".join(chunks).decode(errors="replace")
 
-    def kill_group():
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-
     threading.Thread(target=drain, daemon=True).start()
     try:
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            kill_group()
-            closed.wait(5)  # a process that left the group may still hold the pipe; keep what arrived
+            tree.kill()
+            closed.wait(5)  # a process that left the tree may still hold the pipe; keep what arrived
             proc.wait()
+            tree.close()
             return None, output()
         if closed.wait(1):
+            if tree.running():  # Windows: something detached from the pipe is still in the job
+                BACKGROUND_TREES.add(tree)
+            else:
+                tree.close()
             return code, output()
         # The command is done, but something it started in the background still holds the output pipe.
-        BACKGROUND_GROUPS.add(proc.pid)
+        BACKGROUND_TREES.add(tree)
         text = output()
         return code, (text + ("" if text.endswith("\n") or not text else "\n")
                       + "[localcode: the command exited, but jobs it started in the background are still running; "
                         "they stop when localcode exits]\n")
     except BaseException:
-        kill_group()  # in its own session, the command doesn't get the terminal's Ctrl-C
+        tree.kill()  # in its own session or process group, the command doesn't get the terminal's Ctrl-C
         proc.kill()
         proc.wait()
+        tree.close()
         raise
 
 
@@ -402,7 +398,8 @@ def _arg_paths(arg):
 
 def _safe_simple_command(cmd, root, request="", read_only=False):
     for value in (v for arg in cmd[1:] for v in _arg_paths(arg)):
-        if value.startswith(("/", "~")) or ".." in Path(value).parts:
+        # Drive-letter paths (C:/Users) are absolute on Windows; backslashes already make the command ask.
+        if value.startswith(("/", "~")) or re.match(r"[A-Za-z]:", value) or ".." in Path(value).parts:
             try:
                 (root / os.path.expanduser(value)).resolve().relative_to(root)
             except ValueError:
@@ -495,7 +492,11 @@ class Tools:
                 answer = "n"
             choice = {"": 0, "y": 0, "yes": 0, "a": 2, "always": 2}.get(answer, 1)
         else:
-            choice = self._choose_option(options)
+            # During a full-screen run, a reader thread watches for scroll keys; it steps aside while the
+            # menu reads, or it can take part of an arrow key and leave the menu a lone Esc (No).
+            screen = getattr(sys.stdout, "screen", None)
+            with screen.prompt_keys() if screen is not None and screen.busy else nullcontext():
+                choice = self._choose_option(options)
         if choice == 2:
             self.always.add(tool)
         return choice in (0, 2)
@@ -533,21 +534,14 @@ class Tools:
 
     def _read_key(self):
         """Read one keypress in raw mode, including a whole escape sequence."""
-        import select
-        import termios
-        import tty
         fd = sys.stdin.fileno()
-        saved = termios.tcgetattr(fd)
-        try:
-            tty.setraw(fd)
-            data = os.read(fd, 1)
+        with raw_keys(fd, setraw=True):
+            data = read_keys(fd, 1)
             if data == b"\x1b":
-                while select.select([fd], [], [], 0.05)[0]:
-                    data += os.read(fd, 16)
+                while key_ready(fd, 0.05):
+                    data += read_keys(fd, 16)
                     if data[-1:].isalpha() or data[-1:] == b"~":
                         break
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         return data.decode("utf-8", errors="replace")
 
     # each tool returns a string that is fed back to the model
@@ -807,7 +801,7 @@ class Tools:
             if include and not fnmatch.fnmatch(f.name, include):
                 continue
             try:
-                with open(f, errors="strict") as fh:
+                with open(f, encoding="utf-8", errors="strict") as fh:
                     window = deque(maxlen=2 * context + 1)
                     for n, line in enumerate(chain(fh, repeat("", context)), 1):
                         window.append(line)
@@ -837,25 +831,25 @@ class Tools:
         try:
             status = subprocess.run(
                 ["git", "status", "--short", "--untracked-files=all", "--", *pathspec],
-                cwd=self.root, capture_output=True, text=True, timeout=10)
+                cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if status.returncode:
                 return f"Error: couldn't read Git status: {status.stderr.strip()}"
             # Before the first commit there is no HEAD: compare tracked files with the empty tree instead.
             head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
-                                  cwd=self.root, capture_output=True, text=True, timeout=10)
+                                  cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             base, against = "HEAD", "HEAD"
             if head.returncode:
-                empty = subprocess.run(["git", "hash-object", "-t", "tree", "/dev/null"],
-                                       cwd=self.root, capture_output=True, text=True, timeout=10)
+                empty = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], input="",
+                                       cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
                 base, against = empty.stdout.strip(), "an empty tree (no commits yet)"
             changes = subprocess.run(
                 ["git", "diff", "--no-ext-diff", "--unified=3", base, "--", *pathspec],
-                cwd=self.root, capture_output=True, text=True, timeout=10)
+                cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if changes.returncode:
                 return f"Error: couldn't read Git diff: {changes.stderr.strip()}"
             untracked = subprocess.run(
                 ["git", "ls-files", "--others", "--exclude-standard", "--", *pathspec],
-                cwd=self.root, capture_output=True, text=True, timeout=10)
+                cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if untracked.returncode:
                 return f"Error: couldn't list untracked files: {untracked.stderr.strip()}"
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -971,6 +965,11 @@ def schema(name, desc, props, required):
             "parameters": {"type": "object", "properties": props, "required": required}}}
 
 
+SHELL_LABEL = {"bash": "bash", "sh": "POSIX sh", "powershell": "PowerShell", "cmd": "Windows cmd"}[SHELL_NAME]
+SHELL_DESCRIPTION = SHELL_LABEL + (" (Git Bash on Windows: use Unix commands and forward-slash paths)"
+                                   if WINDOWS and SHELL_NAME == "bash" else
+                                   " (Git Bash isn't installed, so use PowerShell syntax)" if SHELL_NAME == "powershell"
+                                   else "")
 S = {"type": "string"}
 TOOL_SCHEMAS = [
     schema("read_file", "Read numbered source lines. For a search hit, set offset and limit to read just "
@@ -1004,7 +1003,7 @@ TOOL_SCHEMAS = [
     schema("diff", "Show Git status and tracked changes compared with HEAD. Untracked file names are listed; "
            "use read_file to inspect their contents. Use this to understand project changes.",
            {"path": {"type": "string", "description": "project-relative file or directory; defaults to the project"}}, []),
-    schema("bash", "Run a bash command in the project directory. Use for tests, git, builds.",
+    schema("bash", f"Run a {SHELL_LABEL} command in the project directory. Use for tests, git, builds.",
            {"command": S, "timeout": {"type": "integer"}}, ["command"]),
     schema("web_fetch", "Fetch a web page (http or https) and return its readable text, for docs, API "
            "references, changelogs or issues. Long pages come back in parts; the result says which start "
@@ -1088,8 +1087,9 @@ def system_prompt(root):
     git = ""
     if (root / ".git").exists():
         try:
-            git = subprocess.run("git status --short --branch | head -20", shell=True, cwd=root,
-                                 capture_output=True, text=True, timeout=5).stdout
+            status = subprocess.run(["git", "status", "--short", "--branch"], cwd=root,
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout
+            git = "".join(status.splitlines(keepends=True)[:20])
         except Exception:
             pass
     try:
@@ -1101,6 +1101,7 @@ def system_prompt(root):
 
 Working directory: {root}
 Platform: {sys.platform}
+Shell for the bash tool: {SHELL_DESCRIPTION}
 
 Top-level files:
 {listing}
@@ -1120,7 +1121,7 @@ Rules:
 """
     instructions = find_instructions(root)
     if instructions:
-        prompt += f"\nProject instructions from {instructions.name}:\n{instructions.read_text(errors='replace')[:8000]}\n"
+        prompt += f"\nProject instructions from {instructions.name}:\n{instructions.read_text(encoding='utf-8', errors='replace')[:8000]}\n"
     return prompt, instructions
 
 
@@ -1743,7 +1744,7 @@ STATE_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
 
 def load_state():
     try:
-        return json.loads(STATE_PATH.read_text())
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -1751,7 +1752,7 @@ def load_state():
 def save_state(**updates):
     try:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        STATE_PATH.write_text(json.dumps({**load_state(), **updates}, indent=2))
+        STATE_PATH.write_text(json.dumps({**load_state(), **updates}, indent=2), encoding="utf-8")
     except OSError:
         pass  # remembering the model is a convenience; never fail over it
 
@@ -2039,7 +2040,7 @@ def git_facts(root):
                            ("Status", ["git", "status", "--short"]),
                            ("Uncommitted diff size", ["git", "diff", "--stat", "HEAD"])]:
         try:
-            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             continue
         lines = result.stdout.rstrip().splitlines()
@@ -2167,6 +2168,12 @@ def copy_reply(agent):
                   and not m.get("tool_calls") and not parse_text_tool_calls(m["content"])), None)
     if reply is None:
         raise ValueError("No reply to copy yet. Ask the model a question first.")
+    if WINDOWS:
+        try:
+            copy_windows_clipboard(reply)
+        except OSError as error:
+            raise ValueError(f"Couldn't copy: {error}. Use /export instead.") from None
+        return
     candidates = [["pbcopy"]] if sys.platform == "darwin" else [
         ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
     command = next((c for c in candidates if shutil.which(c[0])), None)
@@ -2285,7 +2292,7 @@ def load_editor_history():
     """One JSON string per line. On first run, import the old readline history file."""
     try:
         entries = []
-        for line in EDITOR_HISTORY_PATH.read_text().splitlines():
+        for line in EDITOR_HISTORY_PATH.read_text(encoding="utf-8").splitlines():
             try:
                 value = json.loads(line)
             except ValueError:
@@ -2296,7 +2303,7 @@ def load_editor_history():
     except OSError:
         pass
     try:
-        lines = HISTORY_PATH.read_text().splitlines()
+        lines = HISTORY_PATH.read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
     if lines and lines[0] == "_HiStOrY_V2_":  # libedit escapes spaces and backslashes
@@ -2349,11 +2356,7 @@ class Screen:
         self.raw = TerminalWriter(sys.stdout)
         self.rec = sys.stdout = Transcript(self.raw, self)
         atexit.register(self.stop)
-        try:
-            import signal
-            self.resize_handler = signal.signal(signal.SIGWINCH, lambda *_: self.on_resize())
-        except (ImportError, AttributeError, ValueError):
-            pass
+        self.resize_handler = on_resize(self.on_resize)  # returns the function that stops the notices
         # Alternate screen (the earlier terminal output stays out of view and comes back on exit),
         # plus mouse reporting so the wheel scrolls the conversation.
         self._w("\033[?1049h\033[?1000h\033[?1006h")
@@ -2465,10 +2468,9 @@ class Screen:
 
     def read_busy_keys(self, timeout):
         """Keys typed during a run, from raw input; an unfinished escape sequence waits for the rest."""
-        import select
-        if not select.select([self.busy_fd], [], [], timeout)[0]:
+        if not key_ready(self.busy_fd, timeout):
             return []
-        chunk = os.read(self.busy_fd, 4096)
+        chunk = read_keys(self.busy_fd)
         if not chunk:
             raise EOFError
         self.busy_pending += chunk.decode("utf-8", errors="replace")
@@ -2491,6 +2493,14 @@ class Screen:
             amount *= max(1, self.bottom - self.top - 2)
         self.scroll(amount)
         return True
+
+    @contextmanager
+    def prompt_keys(self):
+        """Hold the keyboard for a prompt during a run: the scroll reader steps aside until it's answered."""
+        self.prompt_waiting.set()  # the scroll reader steps aside instead of re-taking the lock
+        with self.input_lock:
+            self.prompt_waiting.clear()
+            yield
 
     def ask_busy(self, question):
         """An approval prompt during a run. The wheel and PgUp/PgDn still scroll the conversation (to read a
@@ -2549,15 +2559,9 @@ class Screen:
         """Keep wheel/page input out of terminal echo while the model and tools run."""
         if not self.active:
             return self.agent.run(text, request)
-        import termios
-
         self.busy_fd = sys.stdin.fileno()
-        self.busy_saved = termios.tcgetattr(self.busy_fd)
-        self.busy_raw = termios.tcgetattr(self.busy_fd)
-        # Keep ISIG: Ctrl-C still interrupts the model on the main thread.
-        self.busy_raw[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
-        self.busy_raw[0] &= ~(termios.IXON | termios.ICRNL)
-        self.busy_raw[6][termios.VMIN], self.busy_raw[6][termios.VTIME] = 1, 0
+        # Keys without echo, but Ctrl-C still interrupts the model on the main thread.
+        busy_keys = raw_keys(self.busy_fd, interrupt=True)
         done = threading.Event()
 
         def read_scroll():
@@ -2579,7 +2583,7 @@ class Screen:
         self.prompt_waiting.clear()  # an interrupted prompt may have left it set
         self.busy_pending = ""
         self.busy = True
-        termios.tcsetattr(self.busy_fd, termios.TCSADRAIN, self.busy_raw)
+        busy_keys.__enter__()
         self._w("\033[?25l")  # nothing to type while the model works; the cursor would sit in the output
         try:
             thread.start()
@@ -2588,7 +2592,7 @@ class Screen:
             done.set()
             if thread.ident is not None:
                 thread.join()
-            termios.tcsetattr(self.busy_fd, termios.TCSADRAIN, self.busy_saved)
+            busy_keys.__exit__(None, None, None)
             self.busy = False
             with self.lock:
                 self.offset = 0
@@ -2744,15 +2748,9 @@ class Screen:
     def read_line(self):
         """Read one entry in the pinned prompt row, then echo it into the transcript."""
         import codecs
-        import select
-        import termios
 
         fd = sys.stdin.fileno()
-        saved_tty = termios.tcgetattr(fd)
-        raw = termios.tcgetattr(fd)
-        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
-        raw[0] &= ~(termios.IXON | termios.ICRNL)
-        raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+        editor_keys = raw_keys(fd)  # Ctrl-C arrives as a key: it clears the line or quits
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         self.buf, self.pos, self.sel, self.menu_closed, self.in_paste = [], 0, 0, False, False
@@ -2766,20 +2764,20 @@ class Screen:
         # Restore the previous keyboard mode when leaving the editor.
         self._w("\033[>1u")
         self.reading = True
-        termios.tcsetattr(fd, termios.TCSADRAIN, raw)
+        editor_keys.__enter__()
         self._w("\033[?2004h")  # bracketed paste; also signals that input is ready
         result = None
         pending = ""
         try:
             items = self.render()
             while result is None:
-                chunk = os.read(fd, 4096)
+                chunk = read_keys(fd)
                 if not chunk:
                     result = EOFError()
                     break
                 data = pending + decoder.decode(chunk)
                 pending = ""
-                if data == "\x1b" and select.select([fd], [], [], 0.03)[0]:
+                if data == "\x1b" and key_ready(fd, 0.03):
                     pending = data  # the rest of an escape sequence is on its way
                     continue
                 i = 0
@@ -2810,7 +2808,7 @@ class Screen:
                             hist_i, draft = self._history_step(key, hist_i, draft)
                         items = self.render()
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, saved_tty)
+            editor_keys.__exit__(None, None, None)
             self.reading = False
             self.offset = 0
             self.extra = 0
@@ -2998,20 +2996,135 @@ class Screen:
         self.active = False
         sys.stdout = getattr(self.raw, "stream", self.raw)
         if self.resize_handler is not None:
-            import signal
-            signal.signal(signal.SIGWINCH, self.resize_handler)
+            self.resize_handler()
             self.resize_handler = None
         try:
             EDITOR_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-            EDITOR_HISTORY_PATH.write_text("".join(json.dumps(h) + "\n" for h in self.history[-HISTORY_LENGTH:]))
+            EDITOR_HISTORY_PATH.write_text("".join(json.dumps(h) + "\n" for h in self.history[-HISTORY_LENGTH:]),
+                                           encoding="utf-8")
         except OSError:
             pass
         # Mouse and paste modes off, scroll region released, and back to the screen from before.
         self._w("\033[?25h\033[?1006l\033[?1000l\033[?2004l\033[r\033[?1049l")
 
 
+# ---------------------------------------------------------------- setup: update, Ollama and the first model
+
+REPO = os.environ.get("LOCALCODE_REPO", "EthanWellsSr/localcode")
+SOURCE_DIR = Path(__file__).resolve().parent
+
+
+def ask_yes(question):
+    """A yes-or-no question for a person at a terminal; never asks (no) when there's no terminal."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        return input(f"{question} [Y/n] ").strip().lower() in ("", "y", "yes")
+    except EOFError:
+        return False
+
+
+def update():
+    """localcode --update: fast-forward a git install, or replace the files from the latest archive."""
+    if (SOURCE_DIR / ".git").exists() and shutil.which("git"):
+        print(dim(f"Updating {SOURCE_DIR} with git pull"))
+        result = subprocess.run(["git", "-C", str(SOURCE_DIR), "pull", "--ff-only"], capture_output=True,
+                                encoding="utf-8", errors="replace")
+        if result.returncode:
+            sys.exit(red("Couldn't update: ") + (result.stderr or result.stdout).strip()
+                     + "\nIf you changed files in this install, commit or discard the changes and try again.")
+    else:
+        import io
+        import tarfile
+        ref = os.environ.get("LOCALCODE_REF", "main")
+        url = f"https://codeload.github.com/{REPO}/tar.gz/{ref}"
+        print(dim(f"Downloading {url}"))
+        try:
+            with urllib.request.urlopen(url, timeout=60, context=web_context()) as resp:
+                archive = tarfile.open(fileobj=io.BytesIO(resp.read()), mode="r:gz")
+        except (urllib.error.URLError, OSError, tarfile.TarError) as error:
+            sys.exit(red(f"Couldn't download the update: {error}"))
+        for member in archive.getmembers():
+            parts = Path(member.name).parts[1:]  # drop the archive's top folder
+            if not member.isfile() or not parts or ".." in parts:
+                continue
+            target = SOURCE_DIR.joinpath(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.extractfile(member).read())
+    version = subprocess.run([sys.executable, str(SOURCE_DIR / "localcode.py"), "--version"], capture_output=True,
+                             encoding="utf-8", errors="replace").stdout.strip()
+    print(green(f"✓ {version or 'Updated'}"))
+
+
+def ollama_install_hint():
+    if sys.platform == "darwin":
+        return "Install it from https://ollama.com/download (or `brew install ollama`), then open it once."
+    if WINDOWS:
+        return "Install it with `winget install Ollama.Ollama` or from https://ollama.com/download."
+    return "Install it with `curl -fsSL https://ollama.com/install.sh | sh`."
+
+
+def start_ollama():
+    """Offer to start an installed but stopped Ollama, then wait for it. Returns whether it's reachable."""
+    app = Path("/Applications/Ollama.app")
+    binary = shutil.which("ollama") or next((str(p) for p in (
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",) if p.is_file()), None)
+    if not (binary or (sys.platform == "darwin" and app.is_dir())):
+        print(red(f"Can't reach Ollama at {OLLAMA_HOST}, and it doesn't seem to be installed.") + "\n"
+              + ollama_install_hint() + "\nFor a server elsewhere, set OLLAMA_HOST to its address.")
+        return False
+    print(yellow(f"Can't reach Ollama at {OLLAMA_HOST}: it's installed but not running."))
+    if not ask_yes("Start it now?"):
+        print("Open the Ollama app, or run `ollama serve`, then start localcode again.")
+        return False
+    if sys.platform == "darwin" and app.is_dir():
+        subprocess.Popen(["open", "-a", "Ollama"])
+    else:
+        flags = (subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000008) if WINDOWS else 0  # DETACHED_PROCESS
+        subprocess.Popen([binary, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=not WINDOWS, creationflags=flags)
+    for _ in range(40):
+        time.sleep(0.5)
+        try:
+            list_models()
+            print(green("✓ Ollama is running."))
+            return True
+        except (urllib.error.URLError, OSError):
+            continue
+    print(red("Ollama didn't start within 20 seconds.") + " Run `ollama serve` to see why.")
+    return False
+
+
+def pull_model(name):
+    """Download a model through Ollama with a progress line. Returns whether it finished."""
+    print(dim(f"Downloading {name}. Ctrl-C stops; running this again resumes."))
+    shown = ""
+    try:
+        for event in ollama("/api/pull", {"model": name, "stream": True}, stream=True):
+            if event.get("error"):
+                print("\n" + red(f"Download failed: {event['error']}"))
+                return False
+            total, done = event.get("total"), event.get("completed")
+            line = (f"  {event.get('status', '')}"
+                    + (f"  {done / 1e9:5.1f} / {total / 1e9:.1f} GB  {100 * done // total:3d}%" if total and done else ""))
+            if line != shown:
+                print("\r\033[2K" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
+                shown = line
+            if event.get("status") == "success":
+                print("\n" + green(f"✓ {name} is ready."))
+                return True
+    except KeyboardInterrupt:
+        print("\n" + yellow("Download stopped.") + f" Run `ollama pull {name}` or localcode again to resume.")
+        return False
+    except (urllib.error.URLError, OSError) as error:
+        print("\n" + red(f"Download failed: {error}"))
+        return False
+    print()
+    return False
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Coding agent for local Ollama models")
+    ap = argparse.ArgumentParser(prog="localcode", description="Coding agent for local Ollama models")
     ap.add_argument("prompt", nargs="*", help="run one task and exit")
     ap.add_argument("-m", "--model", help="model to use (default: last one picked, else " + DEFAULT_MODEL + ")")
     ap.add_argument("-C", "--cwd", default=".", help="project directory")
@@ -3029,8 +3142,11 @@ def main():
     ap.add_argument("--think", type=str.lower, metavar="LEVEL",
                     help="thinking level, if the model offers one (/model lists them): on, off, low, medium, high, "
                          "or default")
+    ap.add_argument("--update", action="store_true", help="update localcode to the latest version and exit")
     ap.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     args = ap.parse_args()
+    if args.update:
+        return update()
     root = Path(args.cwd).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"project directory does not exist or is not a directory: {root}")
@@ -3044,11 +3160,15 @@ def main():
     try:
         installed = list_models()
     except (urllib.error.URLError, OSError):
-        sys.exit(red(f"Can't reach Ollama at {OLLAMA_HOST}.") +
-                 "\nOpen the Ollama app on your Mac, or run `ollama serve`." +
-                 "\nFor another server, set OLLAMA_HOST to its address.")
+        if not start_ollama():
+            sys.exit(1)
+        installed = list_models()
     if not installed:
-        sys.exit(red(f"No models installed. Try `ollama pull {DEFAULT_MODEL}`."))
+        if not ask_yes(f"No models are installed yet. Download {DEFAULT_MODEL} (about 13 GB) now?"):
+            sys.exit(red("No models installed.") + f" Download one with `ollama pull {DEFAULT_MODEL}`.")
+        if not pull_model(DEFAULT_MODEL):
+            sys.exit(1)
+        installed = list_models()
     # -m flag, then LOCALCODE_MODEL, then the model picked last time, then the built-in default
     model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model") or DEFAULT_MODEL
     if model not in installed:

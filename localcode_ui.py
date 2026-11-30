@@ -9,8 +9,11 @@ import threading
 import time
 import unicodedata
 
+from localcode_os import key_ready, raw_keys, read_keys, setup_console
 
-USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+# On Windows this turns on the console's escape-sequence support; without it, colors and the full-screen
+# interface are off and localcode uses plain prompts.
+USE_COLOR = setup_console() and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
 def c(code, text):
@@ -436,12 +439,9 @@ def pick(rows, start=0, title="", nested=False):
         return int(answer) - 1 if answer.isdigit() and 1 <= int(answer) <= len(rows) else None
 
     import codecs
-    import select
-    import termios
-    import tty
 
     fd = sys.stdin.fileno()
-    saved = termios.tcgetattr(fd)
+    keys = raw_keys(fd, setraw=True)
     out = term_out()
     query, selected, matches, pending = "", start if 0 <= start < len(rows) else 0, list(range(len(rows))), ""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -462,22 +462,22 @@ def pick(rows, start=0, title="", nested=False):
         out.write(f"\033[{max(1, height)};1H" + clip_ansi(dim(footer), max(1, width - 1)))
         out.flush()
 
+    keys.__enter__()
     try:
         if not nested:
             out.write("\033[?1049h")
         out.write("\033[r\033[?25l\033[?1000l")
-        tty.setraw(fd)
         draw()
         while True:
-            if not select.select([fd], [], [], 0.2)[0]:
+            if not key_ready(fd, 0.2):
                 draw()  # also adapt if the window changed size
                 continue
-            chunk = os.read(fd, 4096)
+            chunk = read_keys(fd)
             if not chunk:
                 return None
             data = pending + decoder.decode(chunk)
             pending = ""
-            if data == "\x1b" and select.select([fd], [], [], 0.05)[0]:
+            if data == "\x1b" and key_ready(fd, 0.05):
                 pending = data
                 continue
             index = 0
@@ -512,7 +512,7 @@ def pick(rows, start=0, title="", nested=False):
                 selected = max(0, min(selected, len(matches) - 1))
             draw()
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        keys.__exit__(None, None, None)
         out.write("\033[0m\033[?25h")
         if nested:
             out.write("\033[?1000h")

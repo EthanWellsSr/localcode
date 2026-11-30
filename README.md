@@ -8,7 +8,27 @@ A terminal coding agent built around local [Ollama](https://ollama.com) models. 
 
 ## Install
 
-Needs Python 3.9+ and [Ollama](https://ollama.com).
+macOS and Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | iex
+```
+
+Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download `gpt-oss:20b` (about 13 GB) if you have no models.
+
+localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. To uninstall, delete that folder and the `localcode` command (`~/.local/bin/localcode`, or `%LOCALAPPDATA%\localcode` on Windows).
+
+For `/copy` on Linux, install `xclip` (X11) or `wl-clipboard` (Wayland). Ubuntu 22.04 and later work; Ubuntu 20.04's Python 3.8 is too old.
+
+### Other ways to install
+
+From a clone, for working on localcode itself:
 
 ```bash
 git clone https://github.com/EthanWellsSr/localcode.git
@@ -16,14 +36,17 @@ cd localcode
 pip3 install -e .
 ```
 
-That adds a `localcode` command you can run from any folder. `-e` keeps it pointed at the clone, so `git pull` updates it with no reinstall. To remove it: `pip3 uninstall localcode`.
+`-e` keeps the command pointed at the clone, so `git pull` updates it. On Ubuntu 23.04 and later, the system Python refuses `pip3 install` (`error: externally-managed-environment`); use a virtual environment there: `python3 -m venv ~/.venvs/localcode && ~/.venvs/localcode/bin/pip install -e .`, then link `~/.venvs/localcode/bin/localcode` onto your PATH. Or skip installing and run `python3 localcode.py` from the clone.
 
-If your shell can't find `localcode` after installing, pip's script folder isn't on your PATH; `python3 -m pip show -f localcode` shows where it went.
+### Windows
+
+localcode runs on Windows 10 and later, in Windows Terminal or the classic console. Install [Git for Windows](https://git-scm.com/download/win) too: localcode uses its Git Bash for shell commands, so the model's bash commands work as on macOS and Linux. Without Git Bash it falls back to PowerShell and tells the model to use PowerShell syntax; WSL's `bash.exe` is never used, because it runs inside Linux where your project's paths don't match. The installer reminds you if Git is missing (`winget install Git.Git`).
+
+Commands run in a Windows job object, so a timeout, Ctrl-C or quitting stops everything a command started. Pasting several lines at once is recognized as a paste, not as Enter. `/copy` uses the Windows clipboard.
 
 ## Run
 
 ```bash
-ollama serve                     # if Ollama isn't already running
 localcode                        # interactive, works in the current directory
 localcode -C ~/code/myproject
 localcode "fix the failing tests"   # one-shot
@@ -102,7 +125,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/model` | Open the model picker, then the thinking level when the model has one; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
-| `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS) |
+| `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS, the system clipboard on Windows) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
 | `/clear` | Start a fresh conversation (re-reads `AGENTS.md`) |
 | `/handoff [path]` | Have the model write `handoff.md` (or `path`) so another session can pick up the work |
@@ -135,7 +158,7 @@ Shift+Enter uses the terminal’s [extended keyboard protocol](https://sw.kovidg
 
 Use Ctrl-R to find a previous prompt by a few words. Select it, revise it in the composer, then press Enter when ready. Cancelling keeps your current draft. In `--plain` mode, `/history` offers numbered selection and prints the chosen prompt for copying; readline also provides your shell's usual history search.
 
-After a useful reply, `/copy` puts its original Markdown on the Mac clipboard, including code fences. On Linux it tries `wl-copy`, `xclip`, or `xsel` if installed. If the terminal has no clipboard access, it points you to `/export`.
+After a useful reply, `/copy` puts its original Markdown on the Mac clipboard, including code fences. On Linux it tries `wl-copy`, `xclip`, or `xsel` if installed; on Windows it uses the system clipboard. If the terminal has no clipboard access, it points you to `/export`.
 
 Use `/export notes.md` to keep the conversation in your project, or `/export` for a timestamped filename. Export includes user messages and assistant replies without internal instructions, tool-call payloads, or file contents returned by tools. It creates a new file and never overwrites one. These commands do not make model requests or change the current context.
 
