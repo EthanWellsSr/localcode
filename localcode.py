@@ -184,7 +184,7 @@ def web_context():
                         roots = subprocess.run(
                             ["security", "find-certificate", "-a", "-p",
                              "/System/Library/Keychains/SystemRootCertificates.keychain"],
-                            capture_output=True, text=True, timeout=10).stdout
+                            capture_output=True, encoding="utf-8", errors="replace", timeout=10).stdout
                         if roots:
                             context.load_verify_locations(cadata=roots)
                     except (OSError, subprocess.SubprocessError, ssl.SSLError):
@@ -807,7 +807,7 @@ class Tools:
             if include and not fnmatch.fnmatch(f.name, include):
                 continue
             try:
-                with open(f, errors="strict") as fh:
+                with open(f, encoding="utf-8", errors="strict") as fh:
                     window = deque(maxlen=2 * context + 1)
                     for n, line in enumerate(chain(fh, repeat("", context)), 1):
                         window.append(line)
@@ -837,25 +837,25 @@ class Tools:
         try:
             status = subprocess.run(
                 ["git", "status", "--short", "--untracked-files=all", "--", *pathspec],
-                cwd=self.root, capture_output=True, text=True, timeout=10)
+                cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if status.returncode:
                 return f"Error: couldn't read Git status: {status.stderr.strip()}"
             # Before the first commit there is no HEAD: compare tracked files with the empty tree instead.
             head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
-                                  cwd=self.root, capture_output=True, text=True, timeout=10)
+                                  cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             base, against = "HEAD", "HEAD"
             if head.returncode:
                 empty = subprocess.run(["git", "hash-object", "-t", "tree", "/dev/null"],
-                                       cwd=self.root, capture_output=True, text=True, timeout=10)
+                                       cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
                 base, against = empty.stdout.strip(), "an empty tree (no commits yet)"
             changes = subprocess.run(
                 ["git", "diff", "--no-ext-diff", "--unified=3", base, "--", *pathspec],
-                cwd=self.root, capture_output=True, text=True, timeout=10)
+                cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if changes.returncode:
                 return f"Error: couldn't read Git diff: {changes.stderr.strip()}"
             untracked = subprocess.run(
                 ["git", "ls-files", "--others", "--exclude-standard", "--", *pathspec],
-                cwd=self.root, capture_output=True, text=True, timeout=10)
+                cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
             if untracked.returncode:
                 return f"Error: couldn't list untracked files: {untracked.stderr.strip()}"
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -1089,7 +1089,7 @@ def system_prompt(root):
     if (root / ".git").exists():
         try:
             git = subprocess.run("git status --short --branch | head -20", shell=True, cwd=root,
-                                 capture_output=True, text=True, timeout=5).stdout
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=5).stdout
         except Exception:
             pass
     try:
@@ -1120,7 +1120,7 @@ Rules:
 """
     instructions = find_instructions(root)
     if instructions:
-        prompt += f"\nProject instructions from {instructions.name}:\n{instructions.read_text(errors='replace')[:8000]}\n"
+        prompt += f"\nProject instructions from {instructions.name}:\n{instructions.read_text(encoding='utf-8', errors='replace')[:8000]}\n"
     return prompt, instructions
 
 
@@ -1743,7 +1743,7 @@ STATE_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
 
 def load_state():
     try:
-        return json.loads(STATE_PATH.read_text())
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -1751,7 +1751,7 @@ def load_state():
 def save_state(**updates):
     try:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        STATE_PATH.write_text(json.dumps({**load_state(), **updates}, indent=2))
+        STATE_PATH.write_text(json.dumps({**load_state(), **updates}, indent=2), encoding="utf-8")
     except OSError:
         pass  # remembering the model is a convenience; never fail over it
 
@@ -2039,7 +2039,7 @@ def git_facts(root):
                            ("Status", ["git", "status", "--short"]),
                            ("Uncommitted diff size", ["git", "diff", "--stat", "HEAD"])]:
         try:
-            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             continue
         lines = result.stdout.rstrip().splitlines()
@@ -2285,7 +2285,7 @@ def load_editor_history():
     """One JSON string per line. On first run, import the old readline history file."""
     try:
         entries = []
-        for line in EDITOR_HISTORY_PATH.read_text().splitlines():
+        for line in EDITOR_HISTORY_PATH.read_text(encoding="utf-8").splitlines():
             try:
                 value = json.loads(line)
             except ValueError:
@@ -2296,7 +2296,7 @@ def load_editor_history():
     except OSError:
         pass
     try:
-        lines = HISTORY_PATH.read_text().splitlines()
+        lines = HISTORY_PATH.read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
     if lines and lines[0] == "_HiStOrY_V2_":  # libedit escapes spaces and backslashes
@@ -3003,7 +3003,8 @@ class Screen:
             self.resize_handler = None
         try:
             EDITOR_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-            EDITOR_HISTORY_PATH.write_text("".join(json.dumps(h) + "\n" for h in self.history[-HISTORY_LENGTH:]))
+            EDITOR_HISTORY_PATH.write_text("".join(json.dumps(h) + "\n" for h in self.history[-HISTORY_LENGTH:]),
+                                           encoding="utf-8")
         except OSError:
             pass
         # Mouse and paste modes off, scroll region released, and back to the screen from before.
