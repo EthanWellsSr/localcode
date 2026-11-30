@@ -1150,6 +1150,111 @@ def unnamed_tool_call(text):
     return [{"function": {"name": fits[0], "arguments": args}}]
 
 
+# ---------------------------------------------------------------- history compaction
+# Agent.messages keeps the whole transcript; only the request sent to Ollama is compacted, without model calls.
+
+BYTES_PER_TOKEN = 3  # rough; code and JSON run 3-4 bytes per token, so this errs toward compacting early
+COMPACT_AT, COMPACT_TO, MAX_PROMPT = 0.75, 0.60, 0.90  # shares of NUM_CTX: start, aim, refuse beyond
+KEEP_REQUESTS = 2  # most recent completed requests kept intact when they fit
+KEEP_EXCHANGES = 2  # most recent tool exchanges of the active request, never shortened
+RECAP_BUDGET = 4000  # chars of recap for all compacted requests
+SHORTEN_FIRST = {"bash", "search", "diff", "glob", "list_dir", "web_fetch"}
+CHANGING_TOOLS = ("write_file", "edit_file", "apply_files")
+EARLIER_CONTEXT = ("Earlier conversation context. localcode recapped these finished requests to save space; "
+                   "the files may have changed since, so read them again before relying on details.\n")
+
+
+class ContextTooLarge(Exception):
+    pass
+
+
+def message_size(message):
+    return len(json.dumps(message, ensure_ascii=False).encode()) + 16
+
+
+def excerpt(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def is_tool_result(message, native):
+    if native:
+        return message.get("role") == "tool"
+    return message.get("role") == "user" and message.get("content", "").startswith("Tool result for ")
+
+
+def tool_exchanges(messages):
+    """Each assistant turn with tool calls and its results: (assistant index, [(result index, name, args)])."""
+    exchanges, i = [], 0
+    while i < len(messages):
+        message = messages[i]
+        calls, native = message.get("tool_calls"), True
+        if message.get("role") == "assistant" and not calls and i + 1 < len(messages) \
+                and is_tool_result(messages[i + 1], False):
+            calls, native = parse_text_tool_calls(message.get("content") or ""), False
+        if message.get("role") != "assistant" or not calls:
+            i += 1
+            continue
+        results, j = [], i + 1
+        while j < len(messages) and is_tool_result(messages[j], native):
+            if native:
+                name = messages[j].get("tool_name", "")
+            else:
+                name = messages[j]["content"][len("Tool result for "):].split(":", 1)[0]
+            fn = calls[len(results)].get("function", {}) if len(results) < len(calls) else {}
+            args, _ = tool_arguments(name, fn.get("arguments", {}))
+            results.append((j, name, args if isinstance(args, dict) else {}))
+            j += 1
+        exchanges.append((i, results))
+        i = j
+    return exchanges
+
+
+def call_paths(name, args):
+    if name == "read_files":
+        paths = args.get("paths", [])
+        return [paths] if isinstance(paths, str) else [p for p in paths if isinstance(p, str)]
+    if name == "apply_files":
+        return [f.get("path") for f in args.get("files", []) if isinstance(f, dict) and isinstance(f.get("path"), str)]
+    return [args["path"]] if isinstance(args.get("path"), str) else []
+
+
+def recap_request(segment):
+    """One finished request as a short line: what was asked, how it ended, and the files it changed."""
+    asked = next((m.get("content", "") for m in segment if m.get("role") == "user"), "")
+    last = segment[-1]
+    if last.get("role") == "assistant" and not last.get("tool_calls") and last.get("content"):
+        outcome = excerpt(last["content"], 300)
+    else:
+        outcome = "incomplete (stopped before a final answer)"
+    changed = []
+    for _, results in tool_exchanges(segment):
+        for index, name, args in results:
+            content = segment[index].get("content", "")
+            if name in CHANGING_TOOLS and content.split(":\n", 1)[-1].startswith(("Wrote ", "Edited ", "Applied ")):
+                changed += [p for p in call_paths(name, args) if p not in changed]
+    line = f"- Request: {excerpt(asked, 300)}\n  Outcome: {outcome}"
+    if changed:
+        line += "\n  Files changed: " + excerpt(", ".join(changed), 200)
+    return line
+
+
+def shortened_result(message, name, args):
+    """A tool result cut to its essentials, in the same role and marked so the model can ask again."""
+    content = message.get("content", "")
+    prefix = ""
+    if message.get("role") == "user":
+        prefix, content = content.split("\n", 1) if "\n" in content else (content, "")
+        prefix += "\n"
+    label = {"bash": "$ " + str(args.get("command", "")), "search": "query " + json.dumps(args.get("query", "")),
+             "web_fetch": str(args.get("url", "")), "glob": "pattern " + str(args.get("pattern", ""))}.get(name, "")
+    label = label or ", ".join(call_paths(name, args))
+    body = content if len(content) <= 600 else (content[:300] + "\n…\n" + content[-200:] if name == "bash"
+                                                 else content[:400] + "\n…")
+    note = f"[Shortened by localcode to save context; call {name} again for the full output.]"
+    return {**message, "content": prefix + note + (f"\n{excerpt(label, 200)}" if label.strip() else "") + "\n" + body}
+
+
 class Agent:
     def __init__(self, model, tools, direct_tools=False, checks=()):
         self.model = model
@@ -1166,6 +1271,89 @@ class Agent:
         self.messages = [{"role": "system", "content": prompt}]
         self.tools.forget()
         self.ctx_used, self.last_speed = 0, 0.0
+        self.request_starts = []  # the user message that starts each request, for compaction
+        self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
+
+    def compact(self, messages, extra=0):
+        """Shrink the request toward COMPACT_TO of the context window once it passes COMPACT_AT.
+
+        messages[0] is the system prompt. Finished requests are recapped first, oldest first; then older tool
+        output of the active request is shortened. Returns (messages, recapped requests, shortened results);
+        the list is new when anything changed and self.messages is never modified.
+        """
+        limit = NUM_CTX * BYTES_PER_TOKEN
+        total = extra + sum(message_size(m) for m in messages)
+        if total <= COMPACT_AT * limit:
+            return messages, 0, 0
+        target = COMPACT_TO * limit
+        starts = {id(m) for m in self.request_starts}
+        bounds = [i for i, m in enumerate(messages) if i and id(m) in starts] or [1]
+        # A plan-mode note sent just before a request belongs to that request.
+        bounds = [i - 1 if i > 1 and messages[i - 1].get("role") == "system"
+                  and messages[i - 1].get("content") in (PLAN_NOTE, PLAN_OFF_NOTE) else i for i in bounds]
+        head, active = messages[1:bounds[0]], list(messages[bounds[-1]:])
+        segments = [messages[a:b] for a, b in zip(bounds, bounds[1:])]
+
+        def build(recapped):
+            lines = [recap_request(segment) for segment in segments[:recapped]]
+            omitted = 0
+            while len(lines) > 1 and sum(len(line) + 1 for line in lines) > RECAP_BUDGET:
+                lines.pop(0)
+                omitted += 1
+            if omitted:
+                lines.insert(0, f"- ({omitted} earlier requests not shown)")
+            recap = [{"role": "system", "content": EARLIER_CONTEXT + "\n".join(lines)}] if lines else []
+            return [messages[0], *recap, *head, *(m for segment in segments[recapped:] for m in segment), *active]
+
+        # 1. Finished requests, oldest first; the most recent ones stay intact when the rest make enough room.
+        recapped, current = 0, messages
+        while total > target and recapped < len(segments):
+            recapped += 1
+            current = build(recapped)
+            total = extra + sum(message_size(m) for m in current)
+
+        # 2. Older tool output of the active request: shell, search and diff results first, then earlier reads of
+        # files that were read again, then other results. The latest read of each file and the most recent
+        # exchanges stay intact, and so do user messages such as the prompt and verification failures.
+        shortened = 0
+        if total > target:
+            exchanges = tool_exchanges(active)
+            latest = {}
+            for _, results in exchanges:
+                for index, name, args in results:
+                    if name in ("read_file", "read_files"):
+                        for path in call_paths(name, args):
+                            latest[path] = index
+            older = [item for _, results in exchanges[:-KEEP_EXCHANGES] for item in results]
+            protected = set(latest.values())
+            candidates = ([item for item in older if item[1] in SHORTEN_FIRST]
+                          + [item for item in older if item[1] not in SHORTEN_FIRST and item[0] not in protected])
+            current = list(current)  # edited in place below; never the caller's list
+            offset = len(current) - len(active)
+            for index, name, args in candidates:
+                if total <= target:
+                    break
+                if len(active[index].get("content", "")) <= 600:
+                    continue
+                short = shortened_result(active[index], name, args)
+                total += message_size(short) - message_size(active[index])
+                active[index] = current[offset + index] = short
+                shortened += 1
+            for start, _ in exchanges[:-KEEP_EXCHANGES]:  # reasoning from older steps goes last
+                if total <= target:
+                    break
+                if active[start].get("thinking"):
+                    lean = {k: v for k, v in active[start].items() if k != "thinking"}
+                    total += message_size(lean) - message_size(active[start])
+                    active[start] = current[offset + start] = lean
+
+        # 3. What is left is the current work; refuse rather than let Ollama silently drop part of it.
+        if total > MAX_PROMPT * limit:
+            raise ContextTooLarge(
+                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens, more than the {NUM_CTX:,}-token "
+                "context leaves room for, even after compacting earlier history. Ask for a narrower change or for "
+                "less source at once, or /clear to start over. The conversation is kept for /export.")
+        return current, recapped, shortened
 
     def chat_once(self, retry_prompt=None, after_read=False, hold_reply=False):
         """Stream one assistant turn. Returns (content, tool_calls, native)."""
@@ -1177,6 +1365,13 @@ class Agent:
             messages = [{**messages[0], "content": messages[0]["content"] + self.request_context}, *messages[1:]]
         if retry_prompt:
             messages = messages + [{"role": "user", "content": retry_prompt}]
+        extra = len(json.dumps(TOOL_SCHEMAS)) + (len(json.dumps(DIRECT_TOOL_FORMAT)) if constrain else 0) + 200
+        messages, recapped, shortened = self.compact(messages, extra)
+        if (recapped or shortened) and (recapped, shortened) != self.compaction:
+            parts = ([f"recapped {recapped} earlier request" + ("s" if recapped > 1 else "")] if recapped else []) \
+                + ([f"shortened {shortened} older tool result" + ("s" if shortened > 1 else "")] if shortened else [])
+            print(dim(f"  └ compacted history to fit the context: {' and '.join(parts)}"))
+        self.compaction = (recapped, shortened)
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX}}
         if self.direct_tools:
@@ -1296,6 +1491,7 @@ class Agent:
             self.messages.append({"role": "system", "content": PLAN_NOTE if self.tools.plan else PLAN_OFF_NOTE})
         self.planned = self.tools.plan
         self.messages.append({"role": "user", "content": user_input})
+        self.request_starts.append(self.messages[-1])
         self.tools.request = user_input
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
@@ -1315,7 +1511,11 @@ class Agent:
         for _ in range(MAX_STEPS):
             model = self.model
             verify = bool(self.checks and changed and not self.tools.plan)
-            content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
+            try:
+                content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
+            except ContextTooLarge as error:
+                print(yellow(str(error)))
+                return False
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
