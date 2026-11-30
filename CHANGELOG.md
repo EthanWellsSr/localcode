@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.2.0 — 2026-11-30
+
+- `/model` offers the picked model's thinking levels, asked live from Ollama: low, medium and high effort for gpt-oss, on and off for other thinking models, or the model's default. The level is saved per model; set it directly with `/model <name> <level>` or for one run with `--think`.
+
 ## v1.1.0 — 2026-11-30
 
 - Add `/repair <command>`: run a command and, while it fails, let the model fix the project and run it again, up to 5 attempts.
