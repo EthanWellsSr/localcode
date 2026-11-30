@@ -20,6 +20,18 @@ That adds a `localcode` command you can run from any folder. `-e` keeps it point
 
 If your shell can't find `localcode` after installing, pip's script folder isn't on your PATH; `python3 -m pip show -f localcode` shows where it went.
 
+### Ubuntu and other Linux
+
+Ubuntu 23.04 and later refuse `pip3 install` into the system Python (`error: externally-managed-environment`), so install into a virtual environment and link the command onto your PATH:
+
+```bash
+python3 -m venv ~/.venvs/localcode
+~/.venvs/localcode/bin/pip install -e .
+mkdir -p ~/.local/bin && ln -s ~/.venvs/localcode/bin/localcode ~/.local/bin/localcode
+```
+
+Ubuntu 22.04 (Python 3.10) and 24.04 (Python 3.12) work; Ubuntu 20.04's Python 3.8 is too old. For `/copy`, install `xclip` (X11) or `wl-clipboard` (Wayland).
+
 ### Windows
 
 localcode runs on Windows 10 and later, in Windows Terminal or the classic console. Install [Git for Windows](https://git-scm.com/download/win) too: localcode uses its Git Bash for shell commands, so the model's bash commands work as on macOS and Linux. Without Git Bash it falls back to PowerShell and tells the model to use PowerShell syntax; WSL's `bash.exe` is never used, because it runs inside Linux where your project's paths don't match. Use `py -m pip install -e .` if `pip3` isn't on your PATH.
