@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -49,8 +50,11 @@ DEFAULT_MODEL = "gpt-oss:20b"
 VERSION = "1.0.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
+REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 MAX_TOOL_OUTPUT = 24000
+BASH_TIMEOUT, MAX_BASH_TIMEOUT = 120, 600  # seconds; the model may ask for longer, up to the maximum
+COMMAND_OUTPUT_BUDGET = 10000  # chars of shell output sent to the model; the start and the end are kept
 READ_BUDGET = 12000  # chars per read_file call
 READ_FILES_BUDGET = 24000  # chars per read_files call
 READ_PAGE_LINES = 80
@@ -200,6 +204,64 @@ def page_text(body, content_type, url):
 
 # ---------------------------------------------------------------- tools
 
+
+def run_process(command, cwd, timeout, shell=False):
+    """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
+
+    Returns (exit code, or None when it timed out, and the combined stdout and stderr so far).
+    """
+    proc = subprocess.Popen(command, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+
+    def kill_group():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, output
+    except subprocess.TimeoutExpired:
+        kill_group()
+        try:
+            output, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:  # a process that left the group still holds the output pipe
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
+            output = ""
+        return None, output or ""
+    except BaseException:
+        kill_group()  # in its own session, the command doesn't get the terminal's Ctrl-C
+        proc.kill()
+        proc.wait()
+        raise
+
+
+def crlf(data):
+    """Whether every line of a file's bytes ends with CRLF. Mixed files are edited as they are."""
+    return b"\n" in data and data.count(b"\r\n") == data.count(b"\n")
+
+
+def keep_line_endings(text, data):
+    """New file text with the CRLF line endings of the file's current bytes, when it uses them throughout."""
+    return text.replace("\r\n", "\n").replace("\n", "\r\n") if data is not None and crlf(data) else text
+
+
+def clip_output(text, limit):
+    """Keep the start and the end of long output on whole lines; failures and summaries are usually at the end."""
+    if len(text) <= limit:
+        return text
+    head_budget = limit // 3
+    head = text.rfind("\n", 0, head_budget)
+    head = head if head > 0 else head_budget
+    tail = text.find("\n", len(text) - (limit - head_budget))
+    tail = tail + 1 if 0 <= tail < len(text) - 1 else len(text) - (limit - head_budget)
+    return (text[:head] + f"\n... ({tail - head} chars cut from the middle; narrow the command to see them) ...\n"
+            + text[tail:])
+
+
 # What /auto runs without asking: commands that only read, git queries, and the project's tests.
 SAFE_COMMANDS = {"ls", "pwd", "cd", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat", "du",
                  "which", "echo", "diff", "sort", "cut", "basename", "dirname", "date", "uname", "true"}
@@ -212,7 +274,7 @@ TEST_COMMANDS = [c.split() for c in (
     "pytest", "python -m pytest", "python3 -m pytest", "python -m unittest", "python3 -m unittest",
     "python -m py_compile", "python3 -m py_compile", "npm test", "npm run test", "npm run lint", "npm run build",
     "yarn test", "pnpm test", "cargo test", "cargo check", "cargo build", "go test", "go vet", "go build",
-    "make test", "sed")]
+    "make test")]
 
 
 def asked_to_push(request):
@@ -248,6 +310,10 @@ PLAN_REFUSAL = ("Not run: plan mode is on, so you can only read and search. Repl
 PLAN_NOTE = ("Plan mode is on: you can read files, search and run read-only commands, but nothing that changes "
              "anything. Look around as needed, then reply with what you understood and your plan, and wait.")
 PLAN_OFF_NOTE = "Plan mode is off now: you can make changes, with the user's usual approvals."
+REPEAT_NOTE = ("Not run: you already made this exact call {count} times with no file changes in between, so the "
+               "result would be the same. Use what you have, try a different approach, or give your final answer "
+               "and say what is blocking you.")
+REPEAT_STOP = "Not run: localcode stopped the task because the same tool calls kept repeating."
 
 
 def is_safe_command(command, root, request="", read_only=False):
@@ -519,7 +585,7 @@ class Tools:
                 if self.full_reads.get(path) != fingerprint:
                     return (f"Error: no current full read of {self.rel(path)}. No files changed."
                             + self.replacement_hint(path, old))
-            changes[path] = (old, item["content"].encode())
+            changes[path] = (old, keep_line_endings(item["content"], old).encode())
         changes = {path: pair for path, pair in changes.items() if pair[0] != pair[1]}
         if not changes:
             return "No changes: the batch matches the current files."
@@ -570,12 +636,13 @@ class Tools:
 
     def write_file(self, path, content):
         p = self.resolve(path)
-        old = p.read_text(errors="replace") if p.is_file() else ""
-        print_diff(old, content, self.rel(p))
+        data = p.read_bytes() if p.is_file() else None
+        content = keep_line_endings(content, data)
+        print_diff((data or b"").decode(errors="replace"), content, self.rel(p))
         if not self.confirm("write_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the write."
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_bytes(content.encode())
         self.applied_edits.pop(p, None)
         return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}"
 
@@ -583,7 +650,16 @@ class Tools:
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} does not exist. Use write_file to create it."
-        text = p.read_text(errors="replace")
+        data = p.read_bytes()
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            return (f"Error: {self.rel(p)} isn't UTF-8 text, so edit_file can't change it without altering other "
+                    "bytes. No changes made.")
+        windows = crlf(data)
+        if windows:  # match and edit with plain newlines, then write the file back with CRLF
+            text = text.replace("\r\n", "\n")
+            old_string, new_string = old_string.replace("\r\n", "\n"), new_string.replace("\r\n", "\n")
         operation = (old_string, new_string, bool(replace_all))
         next_step = "Continue with any remaining changes, then use diff to verify."
         count = text.count(old_string)
@@ -592,16 +668,16 @@ class Tools:
             if applied and applied[0] == operation and applied[1] == sha256(text.encode()).digest():
                 return f"Already applied: {self.rel(p)}. {next_step}"
             self.seen = {k: v for k, v in self.seen.items() if k[0] != p}
-            return "Error: old_string not found." + self.replacement_hint(p, p.read_bytes())
+            return "Error: old_string not found." + self.replacement_hint(p, data)
         if count > 1 and not replace_all:
             return (f"Error: old_string appears {count} times. Include more surrounding lines to make it unique, "
                     "or use replace_all when all matches should change."
-                    + self.replacement_hint(p, p.read_bytes()))
+                    + self.replacement_hint(p, data))
         new = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
         print_diff(text, new, self.rel(p))
         if not self.confirm("edit_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the edit."
-        p.write_text(new)
+        p.write_bytes((new.replace("\n", "\r\n") if windows else new).encode())
         self.applied_edits[p] = (operation, sha256(new.encode()).digest())
         line = text.count("\n", 0, text.index(old_string)) + 1
         where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
@@ -701,7 +777,7 @@ class Tools:
         return (result[:MAX_TOOL_OUTPUT] + "\n... diff truncated; call diff with a narrower path.") \
             if len(result) > MAX_TOOL_OUTPUT else result
 
-    def bash(self, command, timeout=120, *, model=None):
+    def bash(self, command, timeout=BASH_TIMEOUT, *, model=None):
         print(dim(f"  $ {command}"))
         if not self.confirm("bash", "", safe=self.auto and is_safe_command(command, self.root, self.request)):
             return "User denied the command."
@@ -718,12 +794,16 @@ class Tools:
                             for p in cmd_parts[2:])):
                 cmd_parts += ["--trailer", f"Assisted-by: localcode ({model})"]
                 command = " ".join(shlex.quote(p) for p in cmd_parts)
-            r = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
-                               text=True, timeout=int(timeout or 120))
-            out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
-            return f"exit code {r.returncode}\n{out}" if out else f"exit code {r.returncode}"
-        except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {timeout}s"
+            try:
+                timeout = max(1, min(MAX_BASH_TIMEOUT, int(timeout or BASH_TIMEOUT)))
+            except (TypeError, ValueError):
+                timeout = BASH_TIMEOUT
+            code, out = run_process(command, self.root, timeout, shell=True)
+            out = clip_output(out.strip(), COMMAND_OUTPUT_BUDGET)
+            status = f"exit code {code}" if code is not None else f"Error: command timed out after {timeout}s"
+            return f"{status}\n{out}" if out else status
+        except OSError as e:
+            return f"Error: couldn't run the command: {e}"
 
     def web_fetch(self, url, start=0):
         url = (url or "").strip()
@@ -988,6 +1068,30 @@ def coerce(value):
         return value
 
 
+def loads_lenient(text):
+    """json.loads, retried without a code fence and trailing commas. Raises the original JSONDecodeError."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        body = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+        body = re.sub(r",\s*([}\]])", r"\1", body)
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            raise error from None
+
+
+def tool_arguments(name, args):
+    """A tool call's arguments as a dict, or an error message for the model when they aren't valid JSON."""
+    if not isinstance(args, str):
+        return args, None
+    try:
+        return loads_lenient(args), None
+    except json.JSONDecodeError as e:
+        return None, (f"Error: the arguments for {name} are not valid JSON ({e.msg} at line {e.lineno} column "
+                      f"{e.colno}), so the tool didn't run. Send the call again with the arguments as one JSON object.")
+
+
 def parse_text_tool_calls(text):
     """Fallback for models that print tool calls as text instead of using native tool calls.
 
@@ -1014,21 +1118,19 @@ def parse_text_tool_calls(text):
             continue
         i = text.find("{", end)
         if isinstance(obj, dict) and obj.get("name") in TOOL_NAMES:
-            args = obj.get("arguments", obj.get("parameters", {}))
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    continue
-            calls.append({"function": {"name": obj["name"], "arguments": args}})
+            # Arguments that aren't valid JSON are kept as text, so the model hears why the call failed.
+            calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
+    if not calls:
+        obj = bare_json_object(text)  # a whole reply with a trailing comma doesn't decode above
+        if obj and obj.get("name") in TOOL_NAMES:
+            calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
     return calls or unnamed_tool_call(text)
 
 
 def bare_json_object(text):
     """The JSON object a reply consists of (optionally in a code fence), or None."""
-    body = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
-        obj = json.loads(body)
+        obj = loads_lenient(text.strip())
     except json.JSONDecodeError:
         return None
     return obj if isinstance(obj, dict) else None
@@ -1048,6 +1150,111 @@ def unnamed_tool_call(text):
     return [{"function": {"name": fits[0], "arguments": args}}]
 
 
+# ---------------------------------------------------------------- history compaction
+# Agent.messages keeps the whole transcript; only the request sent to Ollama is compacted, without model calls.
+
+BYTES_PER_TOKEN = 3  # rough; code and JSON run 3-4 bytes per token, so this errs toward compacting early
+COMPACT_AT, COMPACT_TO, MAX_PROMPT = 0.75, 0.60, 0.90  # shares of NUM_CTX: start, aim, refuse beyond
+KEEP_REQUESTS = 2  # most recent completed requests kept intact when they fit
+KEEP_EXCHANGES = 2  # most recent tool exchanges of the active request, never shortened
+RECAP_BUDGET = 4000  # chars of recap for all compacted requests
+SHORTEN_FIRST = {"bash", "search", "diff", "glob", "list_dir", "web_fetch"}
+CHANGING_TOOLS = ("write_file", "edit_file", "apply_files")
+EARLIER_CONTEXT = ("Earlier conversation context. localcode recapped these finished requests to save space; "
+                   "the files may have changed since, so read them again before relying on details.\n")
+
+
+class ContextTooLarge(Exception):
+    pass
+
+
+def message_size(message):
+    return len(json.dumps(message, ensure_ascii=False).encode()) + 16
+
+
+def excerpt(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def is_tool_result(message, native):
+    if native:
+        return message.get("role") == "tool"
+    return message.get("role") == "user" and message.get("content", "").startswith("Tool result for ")
+
+
+def tool_exchanges(messages):
+    """Each assistant turn with tool calls and its results: (assistant index, [(result index, name, args)])."""
+    exchanges, i = [], 0
+    while i < len(messages):
+        message = messages[i]
+        calls, native = message.get("tool_calls"), True
+        if message.get("role") == "assistant" and not calls and i + 1 < len(messages) \
+                and is_tool_result(messages[i + 1], False):
+            calls, native = parse_text_tool_calls(message.get("content") or ""), False
+        if message.get("role") != "assistant" or not calls:
+            i += 1
+            continue
+        results, j = [], i + 1
+        while j < len(messages) and is_tool_result(messages[j], native):
+            if native:
+                name = messages[j].get("tool_name", "")
+            else:
+                name = messages[j]["content"][len("Tool result for "):].split(":", 1)[0]
+            fn = calls[len(results)].get("function", {}) if len(results) < len(calls) else {}
+            args, _ = tool_arguments(name, fn.get("arguments", {}))
+            results.append((j, name, args if isinstance(args, dict) else {}))
+            j += 1
+        exchanges.append((i, results))
+        i = j
+    return exchanges
+
+
+def call_paths(name, args):
+    if name == "read_files":
+        paths = args.get("paths", [])
+        return [paths] if isinstance(paths, str) else [p for p in paths if isinstance(p, str)]
+    if name == "apply_files":
+        return [f.get("path") for f in args.get("files", []) if isinstance(f, dict) and isinstance(f.get("path"), str)]
+    return [args["path"]] if isinstance(args.get("path"), str) else []
+
+
+def recap_request(segment):
+    """One finished request as a short line: what was asked, how it ended, and the files it changed."""
+    asked = next((m.get("content", "") for m in segment if m.get("role") == "user"), "")
+    last = segment[-1]
+    if last.get("role") == "assistant" and not last.get("tool_calls") and last.get("content"):
+        outcome = excerpt(last["content"], 300)
+    else:
+        outcome = "incomplete (stopped before a final answer)"
+    changed = []
+    for _, results in tool_exchanges(segment):
+        for index, name, args in results:
+            content = segment[index].get("content", "")
+            if name in CHANGING_TOOLS and content.split(":\n", 1)[-1].startswith(("Wrote ", "Edited ", "Applied ")):
+                changed += [p for p in call_paths(name, args) if p not in changed]
+    line = f"- Request: {excerpt(asked, 300)}\n  Outcome: {outcome}"
+    if changed:
+        line += "\n  Files changed: " + excerpt(", ".join(changed), 200)
+    return line
+
+
+def shortened_result(message, name, args):
+    """A tool result cut to its essentials, in the same role and marked so the model can ask again."""
+    content = message.get("content", "")
+    prefix = ""
+    if message.get("role") == "user":
+        prefix, content = content.split("\n", 1) if "\n" in content else (content, "")
+        prefix += "\n"
+    label = {"bash": "$ " + str(args.get("command", "")), "search": "query " + json.dumps(args.get("query", "")),
+             "web_fetch": str(args.get("url", "")), "glob": "pattern " + str(args.get("pattern", ""))}.get(name, "")
+    label = label or ", ".join(call_paths(name, args))
+    body = content if len(content) <= 600 else (content[:300] + "\n…\n" + content[-200:] if name == "bash"
+                                                 else content[:400] + "\n…")
+    note = f"[Shortened by localcode to save context; call {name} again for the full output.]"
+    return {**message, "content": prefix + note + (f"\n{excerpt(label, 200)}" if label.strip() else "") + "\n" + body}
+
+
 class Agent:
     def __init__(self, model, tools, direct_tools=False, checks=()):
         self.model = model
@@ -1064,6 +1271,89 @@ class Agent:
         self.messages = [{"role": "system", "content": prompt}]
         self.tools.forget()
         self.ctx_used, self.last_speed = 0, 0.0
+        self.request_starts = []  # the user message that starts each request, for compaction
+        self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
+
+    def compact(self, messages, extra=0):
+        """Shrink the request toward COMPACT_TO of the context window once it passes COMPACT_AT.
+
+        messages[0] is the system prompt. Finished requests are recapped first, oldest first; then older tool
+        output of the active request is shortened. Returns (messages, recapped requests, shortened results);
+        the list is new when anything changed and self.messages is never modified.
+        """
+        limit = NUM_CTX * BYTES_PER_TOKEN
+        total = extra + sum(message_size(m) for m in messages)
+        if total <= COMPACT_AT * limit:
+            return messages, 0, 0
+        target = COMPACT_TO * limit
+        starts = {id(m) for m in self.request_starts}
+        bounds = [i for i, m in enumerate(messages) if i and id(m) in starts] or [1]
+        # A plan-mode note sent just before a request belongs to that request.
+        bounds = [i - 1 if i > 1 and messages[i - 1].get("role") == "system"
+                  and messages[i - 1].get("content") in (PLAN_NOTE, PLAN_OFF_NOTE) else i for i in bounds]
+        head, active = messages[1:bounds[0]], list(messages[bounds[-1]:])
+        segments = [messages[a:b] for a, b in zip(bounds, bounds[1:])]
+
+        def build(recapped):
+            lines = [recap_request(segment) for segment in segments[:recapped]]
+            omitted = 0
+            while len(lines) > 1 and sum(len(line) + 1 for line in lines) > RECAP_BUDGET:
+                lines.pop(0)
+                omitted += 1
+            if omitted:
+                lines.insert(0, f"- ({omitted} earlier requests not shown)")
+            recap = [{"role": "system", "content": EARLIER_CONTEXT + "\n".join(lines)}] if lines else []
+            return [messages[0], *recap, *head, *(m for segment in segments[recapped:] for m in segment), *active]
+
+        # 1. Finished requests, oldest first; the most recent ones stay intact when the rest make enough room.
+        recapped, current = 0, messages
+        while total > target and recapped < len(segments):
+            recapped += 1
+            current = build(recapped)
+            total = extra + sum(message_size(m) for m in current)
+
+        # 2. Older tool output of the active request: shell, search and diff results first, then earlier reads of
+        # files that were read again, then other results. The latest read of each file and the most recent
+        # exchanges stay intact, and so do user messages such as the prompt and verification failures.
+        shortened = 0
+        if total > target:
+            exchanges = tool_exchanges(active)
+            latest = {}
+            for _, results in exchanges:
+                for index, name, args in results:
+                    if name in ("read_file", "read_files"):
+                        for path in call_paths(name, args):
+                            latest[path] = index
+            older = [item for _, results in exchanges[:-KEEP_EXCHANGES] for item in results]
+            protected = set(latest.values())
+            candidates = ([item for item in older if item[1] in SHORTEN_FIRST]
+                          + [item for item in older if item[1] not in SHORTEN_FIRST and item[0] not in protected])
+            current = list(current)  # edited in place below; never the caller's list
+            offset = len(current) - len(active)
+            for index, name, args in candidates:
+                if total <= target:
+                    break
+                if len(active[index].get("content", "")) <= 600:
+                    continue
+                short = shortened_result(active[index], name, args)
+                total += message_size(short) - message_size(active[index])
+                active[index] = current[offset + index] = short
+                shortened += 1
+            for start, _ in exchanges[:-KEEP_EXCHANGES]:  # reasoning from older steps goes last
+                if total <= target:
+                    break
+                if active[start].get("thinking"):
+                    lean = {k: v for k, v in active[start].items() if k != "thinking"}
+                    total += message_size(lean) - message_size(active[start])
+                    active[start] = current[offset + start] = lean
+
+        # 3. What is left is the current work; refuse rather than let Ollama silently drop part of it.
+        if total > MAX_PROMPT * limit:
+            raise ContextTooLarge(
+                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens, more than the {NUM_CTX:,}-token "
+                "context leaves room for, even after compacting earlier history. Ask for a narrower change or for "
+                "less source at once, or /clear to start over. The conversation is kept for /export.")
+        return current, recapped, shortened
 
     def chat_once(self, retry_prompt=None, after_read=False, hold_reply=False):
         """Stream one assistant turn. Returns (content, tool_calls, native)."""
@@ -1075,6 +1365,13 @@ class Agent:
             messages = [{**messages[0], "content": messages[0]["content"] + self.request_context}, *messages[1:]]
         if retry_prompt:
             messages = messages + [{"role": "user", "content": retry_prompt}]
+        extra = len(json.dumps(TOOL_SCHEMAS)) + (len(json.dumps(DIRECT_TOOL_FORMAT)) if constrain else 0) + 200
+        messages, recapped, shortened = self.compact(messages, extra)
+        if (recapped or shortened) and (recapped, shortened) != self.compaction:
+            parts = ([f"recapped {recapped} earlier request" + ("s" if recapped > 1 else "")] if recapped else []) \
+                + ([f"shortened {shortened} older tool result" + ("s" if shortened > 1 else "")] if shortened else [])
+            print(dim(f"  └ compacted history to fit the context: {' and '.join(parts)}"))
+        self.compaction = (recapped, shortened)
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX}}
         if self.direct_tools:
@@ -1151,23 +1448,28 @@ class Agent:
             label = shlex.join(command)
             print(cyan(f"● Check {label}"))
             try:
-                result = subprocess.run(command, cwd=self.tools.root, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        errors="replace", timeout=120)
-                if result.returncode == 0:
+                code, output = run_process(command, self.tools.root, 120)
+                if code == 0:
                     print(green("  ✓ passed"))
                     continue
-                output = result.stdout.strip()
-                if len(output) > 3000:
-                    output = output[:2000] + "\n...\n" + output[-1000:]
-                failure = f"exit code {result.returncode}\n{output}".strip()
-            except subprocess.TimeoutExpired:
-                failure = "timed out after 120 seconds"
+                if code is None:
+                    failure = "timed out after 120 seconds"
+                else:
+                    output = output.strip()
+                    if len(output) > 3000:
+                        output = output[:2000] + "\n...\n" + output[-1000:]
+                    failure = f"exit code {code}\n{output}".strip()
             except OSError as error:
                 failure = f"could not run: {error}"
             print(yellow(f"  └ {failure}"))
             failures.append(f"{label}\n{failure}")
         return "\n\n".join(failures)
+
+    def add_tool_result(self, name, result, native):
+        if native:
+            self.messages.append({"role": "tool", "content": result, "tool_name": name})
+        else:
+            self.messages.append({"role": "user", "content": f"Tool result for {name}:\n{result}"})
 
     @staticmethod
     def show_reply(content):
@@ -1189,6 +1491,7 @@ class Agent:
             self.messages.append({"role": "system", "content": PLAN_NOTE if self.tools.plan else PLAN_OFF_NOTE})
         self.planned = self.tools.plan
         self.messages.append({"role": "user", "content": user_input})
+        self.request_starts.append(self.messages[-1])
         self.tools.request = user_input
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
@@ -1200,6 +1503,7 @@ class Agent:
             self.request_context += ("\n\nThe user configured checks that localcode will run after your edits. "
                                      "Inspect the actual diff and check the original requirements before finishing.")
         nudged = False
+        repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
         retry_prompt = None
         after_read = False
         changed = False
@@ -1207,7 +1511,11 @@ class Agent:
         for _ in range(MAX_STEPS):
             model = self.model
             verify = bool(self.checks and changed and not self.tools.plan)
-            content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
+            try:
+                content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
+            except ContextTooLarge as error:
+                print(yellow(str(error)))
+                return False
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
@@ -1248,19 +1556,34 @@ class Agent:
                                   **({"tool_calls": tool_calls} if native else {}),
                                   **({"thinking": self.last_thinking} if self.last_thinking else {})})
             after_read = False
-            for call in tool_calls:
+            for index, call in enumerate(tool_calls):
                 fn = call.get("function", {})
-                name, args = fn.get("name", ""), fn.get("arguments", {})
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError:
-                        args = {}
+                name = fn.get("name", "")
+                args, error = tool_arguments(name, fn.get("arguments", {}))
                 preview = ", ".join(f"{k}={json.dumps(v)[:60]}" for k, v in args.items()
                                     if k not in ("content", "old_string", "new_string", "files")) \
                     if isinstance(args, dict) else "invalid arguments"
                 print(cyan(f"● {name}") + dim(f"({preview})"))
-                result = str(self.tools.call(name, args, model=model))
+                signature = json.dumps([name, args], sort_keys=True, default=str)
+                repeats[signature] = repeats.get(signature, 0) + 1
+                if looping:
+                    result = REPEAT_STOP
+                elif repeats[signature] >= REPEAT_LIMIT:
+                    looping = warned
+                    result = REPEAT_STOP if warned else REPEAT_NOTE.format(count=repeats[signature] - 1)
+                    warned = True
+                else:
+                    try:
+                        result = error or str(self.tools.call(name, args, model=model))
+                    except KeyboardInterrupt:
+                        # Answer this call and the rest, or the next request would carry unanswered tool calls.
+                        for skipped in tool_calls[index:]:
+                            self.add_tool_result(skipped.get("function", {}).get("name", ""),
+                                                 "Interrupted: the user stopped this before it finished.", native)
+                        raise
+                if name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied ")):
+                    repeats.clear()
+                    warned = False
                 changed = changed or (
                     name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
@@ -1268,20 +1591,17 @@ class Agent:
                 if (name in ("read_file", "read_files") and not result.startswith("Error:")
                         or name in ("edit_file", "apply_files") and "\n\nCurrent full file " in result):
                     after_read = True
-                if len(result) > MAX_TOOL_OUTPUT:
-                    cut = result.rfind("\n", 0, MAX_TOOL_OUTPUT)
-                    cut = cut if cut > 0 else MAX_TOOL_OUTPUT
-                    result = result[:cut] + f"\n... (output cut off here; {len(result) - cut} more chars not shown)"
+                result = clip_output(result, MAX_TOOL_OUTPUT)
                 first = result.splitlines()[0] if result else ""
                 print(dim(f"  └ {first[:120]}" + (f"  (+{result.count(chr(10))} lines)" if "\n" in result else "")))
-                if native:
-                    self.messages.append({"role": "tool", "content": result, "tool_name": name})
-                else:
-                    self.messages.append({"role": "user", "content": f"Tool result for {name}:\n{result}"})
+                self.add_tool_result(name, result, native)
+            if looping:
+                print(yellow("Stopped: the model kept repeating the same tool call."))
+                return False
         print(yellow(f"Stopped after {MAX_STEPS} steps."))
         if self.checks and changed and not self.tools.plan:
             print(yellow("Verification did not complete."))
-            return False
+        return False
 
 
 # ---------------------------------------------------------------- REPL
@@ -1444,21 +1764,11 @@ def run_bang_command(text, cwd):
         return ""
     print(cyan("$ " + command))
     try:
-        result = subprocess.run(command, shell=True, cwd=str(cwd), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, timeout=60)
-        output = result.stdout
-        status = f"exit code {result.returncode}"
-    except subprocess.TimeoutExpired as e:
-        output = e.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        status = "timed out after 60 seconds"
+        code, output = run_process(command, str(cwd), 60, shell=True)
+        status = f"exit code {code}" if code is not None else "timed out after 60 seconds"
     except OSError as e:
         output, status = "", f"could not run command: {e}"
-    if len(output) > MAX_TOOL_OUTPUT:
-        cut = output.rfind("\n", 0, MAX_TOOL_OUTPUT)
-        cut = cut if cut > 0 else MAX_TOOL_OUTPUT
-        output = output[:cut] + f"\n... (output truncated; {len(output) - cut} more characters)"
+    output = clip_output(output, COMMAND_OUTPUT_BUDGET)
     if output:
         print(output, end="" if output.endswith("\n") else "\n")
     print(dim(f"[{status}]"))

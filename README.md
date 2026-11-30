@@ -142,6 +142,8 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_SHOW_THINKING` | off; `1` prints reasoning models' thinking in full |
 
+When a conversation nears the context window (about 75% of `LOCALCODE_NUM_CTX`, estimated from its size), localcode shrinks what it sends to the model, with no extra model calls: earlier finished requests become a short recap of what was asked, how it ended and which files changed, and then older shell, search and diff results in the current request are shortened. The current prompt, check failures, the latest read of each file and the two most recent tool steps are kept whole. A short notice says when this happens. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/copy` still see the whole conversation.
+
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 
 ## Model notes
