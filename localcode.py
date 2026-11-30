@@ -13,7 +13,7 @@ back to parsing JSON tool calls out of plain text for models that do that.
 import argparse
 import atexit
 from collections import deque
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import fnmatch
 from hashlib import sha256
 from html.parser import HTMLParser
@@ -495,7 +495,11 @@ class Tools:
                 answer = "n"
             choice = {"": 0, "y": 0, "yes": 0, "a": 2, "always": 2}.get(answer, 1)
         else:
-            choice = self._choose_option(options)
+            # During a full-screen run, a reader thread watches for scroll keys; it steps aside while the
+            # menu reads, or it can take part of an arrow key and leave the menu a lone Esc (No).
+            screen = getattr(sys.stdout, "screen", None)
+            with screen.prompt_keys() if screen is not None and screen.busy else nullcontext():
+                choice = self._choose_option(options)
         if choice == 2:
             self.always.add(tool)
         return choice in (0, 2)
@@ -2491,6 +2495,14 @@ class Screen:
             amount *= max(1, self.bottom - self.top - 2)
         self.scroll(amount)
         return True
+
+    @contextmanager
+    def prompt_keys(self):
+        """Hold the keyboard for a prompt during a run: the scroll reader steps aside until it's answered."""
+        self.prompt_waiting.set()  # the scroll reader steps aside instead of re-taking the lock
+        with self.input_lock:
+            self.prompt_waiting.clear()
+            yield
 
     def ask_busy(self, question):
         """An approval prompt during a run. The wheel and PgUp/PgDn still scroll the conversation (to read a
