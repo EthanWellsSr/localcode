@@ -47,9 +47,10 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/"
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
 DEFAULT_MODEL = "gpt-oss:20b"
-VERSION = "1.0.0"
+VERSION = "1.4.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_STEPS = 40
+MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 MAX_TOOL_OUTPUT = 24000
@@ -205,13 +206,51 @@ def page_text(body, content_type, url):
 # ---------------------------------------------------------------- tools
 
 
+SHELL = shutil.which("bash")  # shell commands run in bash, as the bash tool tells the model; else /bin/sh
+
+
+BACKGROUND_GROUPS = set()  # process groups whose commands left jobs running; stopped when localcode exits
+
+
+@atexit.register
+def stop_background():
+    for group in BACKGROUND_GROUPS:
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except OSError:
+            pass
+
+
 def run_process(command, cwd, timeout, shell=False):
     """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
 
-    Returns (exit code, or None when it timed out, and the combined stdout and stderr so far).
+    Returns (exit code, or None when it timed out, and the combined stdout and stderr so far). When the command
+    exits but leaves background jobs running (a dev server started with &), it returns right away with a note;
+    those jobs keep running until localcode exits, and their later output is discarded.
     """
-    proc = subprocess.Popen(command, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    proc = subprocess.Popen(command, shell=shell, executable=SHELL if shell else None, cwd=cwd,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    chunks, collecting, closed = [], [True], threading.Event()
+
+    def drain():
+        # Read in a thread so the pipe never fills, even after we stop collecting for a background job.
+        fd = proc.stdout.fileno()
+        while True:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            if collecting[0]:
+                chunks.append(data)
+        proc.stdout.close()
+        closed.set()
+
+    def output():
+        collecting[0] = False
+        return b"".join(chunks).decode(errors="replace")
 
     def kill_group():
         try:
@@ -219,19 +258,23 @@ def run_process(command, cwd, timeout, shell=False):
         except OSError:
             pass
 
+    threading.Thread(target=drain, daemon=True).start()
     try:
-        output, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, output
-    except subprocess.TimeoutExpired:
-        kill_group()
         try:
-            output, _ = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:  # a process that left the group still holds the output pipe
-            proc.kill()
-            proc.stdout.close()
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group()
+            closed.wait(5)  # a process that left the group may still hold the pipe; keep what arrived
             proc.wait()
-            output = ""
-        return None, output or ""
+            return None, output()
+        if closed.wait(1):
+            return code, output()
+        # The command is done, but something it started in the background still holds the output pipe.
+        BACKGROUND_GROUPS.add(proc.pid)
+        text = output()
+        return code, (text + ("" if text.endswith("\n") or not text else "\n")
+                      + "[localcode: the command exited, but jobs it started in the background are still running; "
+                        "they stop when localcode exits]\n")
     except BaseException:
         kill_group()  # in its own session, the command doesn't get the terminal's Ctrl-C
         proc.kill()
@@ -266,7 +309,9 @@ def clip_output(text, limit):
 SAFE_COMMANDS = {"ls", "pwd", "cd", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat", "du",
                  "which", "echo", "diff", "sort", "cut", "basename", "dirname", "date", "uname", "true"}
 UNSAFE_FLAGS = {"find": {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"},
-                "sort": {"-o", "--output"}, "rg": {"--pre"}, "tail": {"-f", "-F", "--follow"}}
+                "sort": {"--output"}, "rg": {"--pre"}, "tail": {"--follow"}, "date": {"--set"}, "file": {"--compile"}}
+# Short options that write files, set the clock or never exit, also when combined (-ro) or given a value (-ofile).
+UNSAFE_SHORT = {"sort": "o", "tail": "fF", "tree": "oR", "date": "s", "file": "C"}
 SAFE_GIT = {"status", "diff", "log", "show", "blame", "grep", "rev-parse", "ls-files", "describe", "shortlog"}
 GIT_LISTING = {"branch": {"-a", "-r", "-v", "-vv", "-l", "--list", "--all", "--show-current"},
                "tag": {"-l", "--list"}, "remote": {"-v"}}
@@ -344,9 +389,19 @@ def is_safe_command(command, root, request="", read_only=False):
     return all(cmd and _safe_simple_command(cmd, root, request, read_only) for cmd in commands)
 
 
+def _arg_paths(arg):
+    """The values in an argument that could be paths: the argument itself, a --flag=value value, and the value
+    attached to a short option (-o/tmp/x, -ro../x)."""
+    values = [arg]
+    if arg.startswith("-") and "=" in arg:
+        values.append(arg.split("=", 1)[1])
+    if arg.startswith("-") and not arg.startswith("--"):
+        values += [arg[i:] for i in range(2, len(arg)) if arg[i - 1].isalpha()]
+    return values
+
+
 def _safe_simple_command(cmd, root, request="", read_only=False):
-    for arg in cmd[1:]:
-        value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
+    for value in (v for arg in cmd[1:] for v in _arg_paths(arg)):
         if value.startswith(("/", "~")) or ".." in Path(value).parts:
             try:
                 (root / os.path.expanduser(value)).resolve().relative_to(root)
@@ -354,7 +409,10 @@ def _safe_simple_command(cmd, root, request="", read_only=False):
                 return False
     name = cmd[0]
     if name in SAFE_COMMANDS:
-        return not any(a.split("=", 1)[0] in UNSAFE_FLAGS.get(name, ()) for a in cmd[1:])
+        short = UNSAFE_SHORT.get(name, "")
+        return not any(a.split("=", 1)[0] in UNSAFE_FLAGS.get(name, ())
+                       or a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in short)
+                       for a in cmd[1:])
     if name == "git" and len(cmd) > 1:
         if any(a.startswith(("--output", "-O", "--open-files-in-pager")) for a in cmd[2:]):
             return False
@@ -403,6 +461,20 @@ class Tools:
             return ".git" not in p.relative_to(self.root).parts
         except ValueError:
             return False
+
+    def outside_denied(self, tool, p):
+        """None when p is inside the project or the user allows the read; otherwise the refusal for the model.
+
+        Reads outside the project always ask, in every mode but /yolo: with web_fetch auto-approved, a read that
+        didn't ask could send ~/.ssh or a .env file elsewhere."""
+        try:
+            p.relative_to(self.root)
+            return None
+        except ValueError:
+            pass
+        if self.confirm(tool, f"{p} (outside the project)"):
+            return None
+        return f"User denied access to {p}, which is outside the project."
 
     def approvals(self):
         return "yolo" if self.auto_approve else "auto" if self.auto else "ask"
@@ -491,6 +563,9 @@ class Tools:
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} is not a file"
+        denied = self.outside_denied("read_file", p)
+        if denied:
+            return denied
         offset = max(1, int(offset or 1))
         mtime = p.stat().st_mtime
         source = p.read_bytes()
@@ -650,6 +725,9 @@ class Tools:
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} does not exist. Use write_file to create it."
+        if not old_string:
+            return ("Error: old_string is empty, so there is nothing to find. To add text, put a nearby line in "
+                    "old_string and that line plus the new text in new_string. No changes made.")
         data = p.read_bytes()
         try:
             text = data.decode()
@@ -687,6 +765,9 @@ class Tools:
         p = self.resolve(path)
         if not p.is_dir():
             return f"Error: {path} is not a directory"
+        denied = self.outside_denied("list_dir", p)
+        if denied:
+            return denied
         entries = sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name))
         return "\n".join(e.name + ("/" if e.is_dir() else "") for e in entries if e.name not in IGNORED_DIRS) or "(empty)"
 
@@ -698,8 +779,14 @@ class Tools:
 
     def glob(self, pattern, path="."):
         base = self.resolve(path)
+        denied = self.outside_denied("glob", base)
+        if denied:
+            return denied
+        # fnmatch's **/ needs at least one directory; in glob patterns it also matches none (src/**/*.ts: src/a.ts).
+        patterns = {pattern, pattern.replace("**/", "")}
         hits = [self.rel(f) for f in self._walk(base)
-                if fnmatch.fnmatch(str(f.relative_to(base)), pattern) or fnmatch.fnmatch(f.name, pattern)]
+                if any(fnmatch.fnmatch(str(f.relative_to(base)), p) for p in patterns)
+                or fnmatch.fnmatch(f.name, pattern)]
         hits.sort()
         return "\n".join(hits[:200]) + (f"\n... {len(hits)} matches total" if len(hits) > 200 else "") if hits else "No matches"
 
@@ -711,6 +798,9 @@ class Tools:
         context = max(0, min(5, int(context)))
         limit = max(1, min(150, int(limit)))
         base = self.resolve(path)
+        denied = self.outside_denied("search", base)
+        if denied:
+            return denied
         files = [base] if base.is_file() else self._walk(base)
         out, used = [], 0
         for f in files:
@@ -750,8 +840,16 @@ class Tools:
                 cwd=self.root, capture_output=True, text=True, timeout=10)
             if status.returncode:
                 return f"Error: couldn't read Git status: {status.stderr.strip()}"
+            # Before the first commit there is no HEAD: compare tracked files with the empty tree instead.
+            head = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                                  cwd=self.root, capture_output=True, text=True, timeout=10)
+            base, against = "HEAD", "HEAD"
+            if head.returncode:
+                empty = subprocess.run(["git", "hash-object", "-t", "tree", "/dev/null"],
+                                       cwd=self.root, capture_output=True, text=True, timeout=10)
+                base, against = empty.stdout.strip(), "an empty tree (no commits yet)"
             changes = subprocess.run(
-                ["git", "diff", "--no-ext-diff", "--unified=3", "HEAD", "--", *pathspec],
+                ["git", "diff", "--no-ext-diff", "--unified=3", base, "--", *pathspec],
                 cwd=self.root, capture_output=True, text=True, timeout=10)
             if changes.returncode:
                 return f"Error: couldn't read Git diff: {changes.stderr.strip()}"
@@ -767,7 +865,7 @@ class Tools:
         if status.stdout.strip():
             parts.append("Git status:\n" + status.stdout.strip())
         if changes.stdout.strip():
-            parts.append("Tracked changes compared with HEAD:\n" + changes.stdout.strip())
+            parts.append(f"Tracked changes compared with {against}:\n" + changes.stdout.strip())
         if untracked.stdout.strip():
             parts.append("Untracked files (read these with read_file to inspect their contents):\n"
                          + untracked.stdout.strip())
@@ -906,7 +1004,7 @@ TOOL_SCHEMAS = [
     schema("diff", "Show Git status and tracked changes compared with HEAD. Untracked file names are listed; "
            "use read_file to inspect their contents. Use this to understand project changes.",
            {"path": {"type": "string", "description": "project-relative file or directory; defaults to the project"}}, []),
-    schema("bash", "Run a shell command in the project directory (zsh/bash). Use for tests, git, builds.",
+    schema("bash", "Run a bash command in the project directory. Use for tests, git, builds.",
            {"command": S, "timeout": {"type": "integer"}}, ["command"]),
     schema("web_fetch", "Fetch a web page (http or https) and return its readable text, for docs, API "
            "references, changelogs or issues. Long pages come back in parts; the result says which start "
@@ -1260,6 +1358,7 @@ class Agent:
         self.model = model
         self.tools = tools
         self.direct_tools = direct_tools
+        self.think = None  # thinking level from /model ("on", "off" or a named level), or None for the default
         self.checks = checks
         self.show_stats = True
         self.reset()
@@ -1271,6 +1370,7 @@ class Agent:
         self.messages = [{"role": "system", "content": prompt}]
         self.tools.forget()
         self.ctx_used, self.last_speed = 0, 0.0
+        self.edited = False
         self.request_starts = []  # the user message that starts each request, for compaction
         self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
 
@@ -1350,9 +1450,10 @@ class Agent:
         # 3. What is left is the current work; refuse rather than let Ollama silently drop part of it.
         if total > MAX_PROMPT * limit:
             raise ContextTooLarge(
-                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens, more than the {NUM_CTX:,}-token "
-                "context leaves room for, even after compacting earlier history. Ask for a narrower change or for "
-                "less source at once, or /clear to start over. The conversation is kept for /export.")
+                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens even after compacting earlier history, "
+                f"over the {int(MAX_PROMPT * NUM_CTX):,}-token limit ({MAX_PROMPT:.0%} of the {NUM_CTX:,}-token "
+                "context, leaving room for the reply). Ask for a narrower change or for less source at once, or "
+                "/clear to start over. The conversation is kept for /export.")
         return current, recapped, shortened
 
     def chat_once(self, retry_prompt=None, after_read=False, hold_reply=False):
@@ -1374,6 +1475,8 @@ class Agent:
         self.compaction = (recapped, shortened)
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX}}
+        if self.think and not self.direct_tools:
+            payload["think"] = think_value(self.think)
         if self.direct_tools:
             payload["think"] = False
             payload["options"]["temperature"] = 0
@@ -1479,7 +1582,8 @@ class Agent:
         if printer.needs_newline:
             print()
 
-    def run(self, user_input):
+    def run(self, user_input, request=None):
+        """Handle one user request. request, when given, replaces user_input as the user's own words for approvals."""
         # Reasoning models need their own reasoning between tool calls of a task (without it gpt-oss starts
         # thinking out loud in its replies), but not from tasks that are finished.
         for message in self.messages:
@@ -1492,7 +1596,8 @@ class Agent:
         self.planned = self.tools.plan
         self.messages.append({"role": "user", "content": user_input})
         self.request_starts.append(self.messages[-1])
-        self.tools.request = user_input
+        self.tools.request = user_input if request is None else request
+        self.edited = False  # whether a file change succeeded in this request; /repair stops without one
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
         self.tools.applied_edits.clear()
@@ -1519,7 +1624,7 @@ class Agent:
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
-                    return False if verify else None
+                    return False
                 print(dim("  └ model returned an empty reply; retrying"))
                 retry_prompt = ("Your previous reply was empty. Continue the original request. "
                                 "Send the tool call now if you need to act, or give your final answer.")
@@ -1584,6 +1689,7 @@ class Agent:
                 if name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied ")):
                     repeats.clear()
                     warned = False
+                    self.edited = True
                 changed = changed or (
                     name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
@@ -1613,6 +1719,8 @@ COMMANDS = {
     "/copy": "copy the last reply to the clipboard",
     "/export": "save this conversation as Markdown: /export [path]",
     "/clear": "start a fresh conversation",
+    "/handoff": "have the model write handoff.md for another session to pick up from: /handoff [path]",
+    "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
     "/auto": "toggle auto mode: approve safe edits, commands and fetches, ask about the rest",
     "/yolo": "toggle auto-approve for everything, including risky commands",
@@ -1665,6 +1773,73 @@ def model_details():
     return details
 
 
+
+
+def think_value(level):
+    """The think value Ollama takes for a level name: on/off are booleans, other levels are sent as named."""
+    return {"on": True, "off": False}.get(level, level)
+
+
+def think_label(level, options):
+    """How a level reads in the picker: effort levels say which end is fastest and which most thorough."""
+    if level in ("on", "off"):
+        return "Thinking on" if level == "on" else "Thinking off · fastest replies"
+    named = [o for o in options if o not in ("on", "off")]
+    fastest = named and level == named[0] and "off" not in options and len(named) > 1
+    hint = " · fastest" if fastest else " · slowest, most thorough" if len(named) > 1 and level == named[-1] else ""
+    name = {"xhigh": "Extra-high", "none": "No"}.get(level, level.capitalize())
+    return f"{name} effort{hint}"
+
+
+def thinking_options(model):
+    """The thinking levels a model offers, asked live from Ollama: (levels, default level or None).
+
+    Ollama 0.34.3 and later report them in /api/show as thinking: {values, default}, per model (gpt-oss:
+    low/medium/high; Qwen 3.8: off/low/medium/xhigh; Gemma 4, GLM, DeepSeek and others: on/off). Older servers
+    only list a "thinking" capability: there gpt-oss takes effort levels and other thinking models on or off.
+    A model with one fixed setting has nothing to choose, so it gets no levels."""
+    try:
+        info = ollama("/api/show", {"model": model})
+    except (urllib.error.URLError, OSError, ValueError):
+        return [], None
+    reported = info.get("thinking")
+    if isinstance(reported, dict) and isinstance(reported.get("values"), list):
+        names = {True: "on", False: "off"}
+        levels = [names.get(v, v) if isinstance(v, bool) else v for v in reported["values"]
+                  if isinstance(v, (bool, str)) and v != ""]
+        default = reported.get("default")
+        default = names.get(default, default) if isinstance(default, (bool, str)) else None
+        return (levels, default) if len(levels) > 1 else ([], None)
+    if "thinking" not in info.get("capabilities", []):
+        return [], None
+    if info.get("model_info", {}).get("general.architecture") == "gptoss":
+        return ["low", "medium", "high"], "medium"
+    return ["on", "off"], None
+
+
+def saved_thinking(model, options):
+    """The level saved for this model, if the model still offers it."""
+    level = load_state().get("thinking", {}).get(model)
+    return level if level in options else None
+
+
+def save_thinking(model, level):
+    levels = {k: v for k, v in load_state().get("thinking", {}).items() if k != model}
+    save_state(thinking={**levels, **({model: level} if level else {})})
+
+
+def pick_thinking(model, current, options, default=None, chooser=pick):
+    """Choose a thinking level from options. Returns (chosen, level); level None means the model's default."""
+    choices = [None] + options
+    rows = [("Model default" + (f" ({think_label(default, options).split(' · ')[0].lower()})" if default else "")
+             if c is None else think_label(c, options)) + ("  (current)" if c == current else "") for c in choices]
+    i = chooser(rows, choices.index(current) if current in choices else 0,
+                f"Thinking level for {model} · Esc keeps the current one")
+    return (False, current) if i is None else (True, choices[i])
+
+
+def thinking_label(agent):
+    return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
 def pick_model(current, chooser=pick):
@@ -1755,6 +1930,21 @@ def read_input(screen=None):
         return "\n".join(lines).strip()
 
 
+def run_user_command(command, cwd, timeout):
+    """Run a command the user typed, show its output, and return (exit code or None, bounded output, status)."""
+    print(cyan("$ " + command))
+    try:
+        code, output = run_process(command, str(cwd), timeout, shell=True)
+        status = f"exit code {code}" if code is not None else f"timed out after {timeout} seconds"
+    except OSError as e:
+        code, output, status = None, "", f"could not run command: {e}"
+    output = clip_output(output, COMMAND_OUTPUT_BUDGET)
+    if output:
+        print(output, end="" if output.endswith("\n") else "\n")
+    print(dim(f"[{status}]"))
+    return code, output, status
+
+
 def run_bang_command(text, cwd):
     """Run an explicit ! command, show its output, and return it as model context."""
     if not text.startswith("!"):
@@ -1762,17 +1952,134 @@ def run_bang_command(text, cwd):
     command = text[1:].strip()
     if not command:
         return ""
-    print(cyan("$ " + command))
-    try:
-        code, output = run_process(command, str(cwd), 60, shell=True)
-        status = f"exit code {code}" if code is not None else "timed out after 60 seconds"
-    except OSError as e:
-        output, status = "", f"could not run command: {e}"
-    output = clip_output(output, COMMAND_OUTPUT_BUDGET)
-    if output:
-        print(output, end="" if output.endswith("\n") else "\n")
-    print(dim(f"[{status}]"))
+    _, output, status = run_user_command(command, cwd, 60)
     return f"User ran: {command}\nCommand output:\n{output}\n[{status}]"
+
+
+REPAIR_PROMPT = ("/repair: the command `{command}` fails ({status}). Find the cause in this project and fix it with "
+                 "file edits. When you're done, reply with a short summary; localcode then runs the command again.\n\n"
+                 "Command output:\n{output}")
+REPAIR_RETRY_PROMPT = ("/repair: after your changes, `{command}` still fails ({status}). Attempt {attempt} of "
+                       "{limit}. Fix what remains, then reply with a short summary.\n\nCommand output:\n{output}")
+
+
+def repair(agent, command, run_agent):
+    """/repair: run the user's command; while it fails, have the model fix the project and run it again.
+
+    The user typed the command, so it runs like a ! command, without approval, every time. The model's edits go
+    through the usual approvals. Stops when the command passes, after MAX_REPAIR_ATTEMPTS fixes, or when a fix
+    attempt ends without a file change. Returns whether the command passed.
+    """
+    if not command:
+        print(yellow("Usage: /repair <command>, for example /repair pytest"))
+        return False
+    if agent.tools.plan:
+        print(yellow("/repair needs to change files, and plan mode is on. /plan to turn it off, then try again."))
+        return False
+    for attempt in range(MAX_REPAIR_ATTEMPTS + 1):
+        code, output, status = run_user_command(command, agent.tools.root, BASH_TIMEOUT)
+        if code == 0:
+            fixes = f" after {attempt} repair attempt{'s' if attempt != 1 else ''}" if attempt else ""
+            print(green(f"✓ {command} passed{fixes}."))
+            return True
+        if attempt == MAX_REPAIR_ATTEMPTS:
+            break
+        print(dim(f"Repair attempt {attempt + 1} of {MAX_REPAIR_ATTEMPTS}"))
+        template = REPAIR_RETRY_PROMPT if attempt else REPAIR_PROMPT
+        prompt = template.format(command=command, status=status, output=output or "(no output)",
+                                 attempt=attempt + 1, limit=MAX_REPAIR_ATTEMPTS)
+        # Only the typed command counts as the user's words for approvals, not the output it printed.
+        if run_agent(prompt, request=f"/repair {command}") is False:
+            print(yellow(f"/repair stopped: that attempt ended without a successful answer (see above), so {command} "
+                         "wasn't run again."))
+            return False
+        if not agent.edited:
+            print(yellow(f"/repair stopped: the model changed no files, so {command} would fail the same way."))
+            return False
+    print(yellow(f"/repair gave up after {MAX_REPAIR_ATTEMPTS} attempts: {command} still fails. "
+                 "The changes so far are kept for review."))
+    return False
+
+
+HANDOFF_FILE = "handoff.md"
+HANDOFF_PROMPT = """/handoff: write a handoff document to {path} with write_file, so another coding agent that has \
+none of this conversation can pick up exactly where this session leaves off.
+
+First check the current state with diff, and read files where you need to; don't rely on memory alone and don't \
+invent anything. Then write {path} in Markdown with these sections:
+
+# Handoff: <the work, in one line>
+Start with the line "For the next agent: read this whole file before acting."
+## Goal
+What the user wants overall, in their terms, with every constraint and preference they stated.
+## Status
+Done, in progress or blocked, in one or two sentences.
+## Done so far
+The changes made, by file, and why.
+## Next steps
+An ordered list of concrete actions that name files, functions and commands.
+## Decisions and gotchas
+Choices made and why, approaches that failed, and things to avoid.
+## How to verify
+The commands or checks that show the work is correct, and their last known result.
+## Open questions
+Anything the user still has to decide, or "None".
+
+Keep it under about 150 lines. When the file is written, reply with one sentence.
+
+Session facts gathered by localcode (the requests are excerpts, oldest first):
+{facts}"""
+
+
+def git_facts(root):
+    """Branch, recent commits, status and diff size, for the handoff; empty outside a Git repository."""
+    facts = []
+    for label, command in [("Branch", ["git", "rev-parse", "--abbrev-ref", "HEAD"]),
+                           ("Recent commits", ["git", "log", "--oneline", "-5"]),
+                           ("Status", ["git", "status", "--short"]),
+                           ("Uncommitted diff size", ["git", "diff", "--stat", "HEAD"])]:
+        try:
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        lines = result.stdout.rstrip().splitlines()
+        if result.returncode or not lines:
+            continue
+        shown = lines[:30] + ([f"... {len(lines) - 30} more lines"] if len(lines) > 30 else [])
+        facts.append(f"{label}:\n" + "\n".join("  " + line for line in shown))
+    return facts
+
+
+def handoff_facts(agent):
+    """What localcode knows about the session without asking the model: requests, outcomes, files and Git."""
+    facts = [f"Date: {time.strftime('%Y-%m-%d %H:%M')}", f"Model: {agent.model}", f"Project: {agent.tools.root}"]
+    starts = [i for i, m in enumerate(agent.messages) if any(m is s for s in agent.request_starts)]
+    recaps = [recap_request(agent.messages[a:b]) for a, b in zip(starts, starts[1:] + [len(agent.messages)])]
+    if len(recaps) > 15:
+        recaps = [f"- ({len(recaps) - 15} earlier requests not shown)"] + recaps[-15:]
+    facts.append("Requests this session:\n" + ("\n".join(recaps) if recaps else "  (none yet)"))
+    return "\n".join(facts + git_facts(agent.tools.root))
+
+
+def handoff(agent, path, run_agent):
+    """/handoff: have the model write a handoff document another session can pick the work up from.
+
+    localcode gathers the session's requests, outcomes, changed files and Git state itself, so they survive
+    history compaction, and the model writes the document with its usual tools and approvals."""
+    if agent.tools.plan:
+        print(yellow("/handoff needs to write a file, and plan mode is on. /plan to turn it off, then try again."))
+        return False
+    target = agent.tools.resolve(path or HANDOFF_FILE)
+    before = target.read_bytes() if target.is_file() else None
+    name = agent.tools.rel(target)
+    prompt = HANDOFF_PROMPT.format(path=name, facts=handoff_facts(agent))
+    run_agent(prompt, request="/handoff")
+    after = target.read_bytes() if target.is_file() else None
+    if after is None or after == before:
+        print(yellow(f"/handoff: the model didn't write {name}. Try again, or ask it to write the handoff directly."))
+        return False
+    print(green(f"✓ Wrote {name}.") + dim(" In a new session, ask the model to continue from it."))
+    return True
 
 
 def fmt_tokens(n):
@@ -1802,7 +2109,9 @@ def welcome_lines(agent):
     return [bold("Your project. Your models.") + dim(f"  localcode v{VERSION}"),
             dim("Start with a task, or explore before making changes."), "",
             dim("/model") + " choose a model   " + dim("/help") + " keys and commands",
-            instructions_status(agent.instructions)]
+            instructions_status(agent.instructions)] + (
+        [green(f"✓ {HANDOFF_FILE} found") + dim(f" · ask the model to continue from {HANDOFF_FILE}")]
+        if (agent.tools.root / HANDOFF_FILE).is_file() else [])
 
 
 def show_status(agent):
@@ -1810,7 +2119,8 @@ def show_status(agent):
     pct = round(100 * agent.ctx_used / NUM_CTX) if NUM_CTX else 0
     print(bold("Session"))
     for label, value in [
-        ("Version", VERSION), ("Model", agent.model), ("Ollama", OLLAMA_HOST),
+        ("Version", VERSION), ("Model", agent.model), ("Thinking", thinking_label(agent) + " (/model to change)"),
+        ("Ollama", OLLAMA_HOST),
         ("Workspace", str(agent.tools.root)),
         ("Instructions", str(agent.instructions) if agent.instructions else "No project instructions"),
         ("Context", f"{fmt_tokens(agent.ctx_used)} / {fmt_tokens(NUM_CTX)} ({pct}%)"),
@@ -2235,10 +2545,10 @@ class Screen:
                         self.rec.cur = self.rec.cur[:-1]
                         self._w("\b \b")
 
-    def run_agent(self, text):
+    def run_agent(self, text, request=None):
         """Keep wheel/page input out of terminal echo while the model and tools run."""
         if not self.active:
-            return self.agent.run(text)
+            return self.agent.run(text, request)
         import termios
 
         self.busy_fd = sys.stdin.fileno()
@@ -2273,7 +2583,7 @@ class Screen:
         self._w("\033[?25l")  # nothing to type while the model works; the cursor would sit in the output
         try:
             thread.start()
-            return self.agent.run(text)
+            return self.agent.run(text, request)
         finally:
             done.set()
             if thread.ident is not None:
@@ -2293,6 +2603,8 @@ class Screen:
         approvals = {"yolo": yellow("auto-approve"), "auto": cyan("auto mode"),
                      "ask": green("ask to edit")}[a.tools.approvals()]
         model = abbreviate(a.model, max(4, self.w // 3))
+        if a.think:
+            model += " " + dim(f"think {a.think}")
         parts = [model] + ([yellow("plan mode")] if a.tools.plan else []) + [approvals, color(f"ctx {pct}%")]
         if self.w >= 80:
             filled = min(8, max(0, round(pct * 8 / 100)))
@@ -2714,6 +3026,9 @@ def main():
                     help="use minimal reasoning and constrain the next reply after a source read")
     ap.add_argument("--check", action="append", default=[], metavar="COMMAND",
                     help="run a selected verification command after edits (repeatable, without a shell)")
+    ap.add_argument("--think", type=str.lower, metavar="LEVEL",
+                    help="thinking level, if the model offers one (/model lists them): on, off, low, medium, high, "
+                         "or default")
     ap.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     args = ap.parse_args()
     root = Path(args.cwd).expanduser().resolve()
@@ -2747,6 +3062,14 @@ def main():
 
     tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
     agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks)
+    options, _ = thinking_options(model)
+    if args.think and args.think != "default":
+        if args.think not in options:
+            sys.exit(red(f"{model} doesn't offer thinking level {args.think}.") + (
+                f" It offers: {', '.join(['default'] + options)}." if options else " It has no thinking levels to choose in Ollama."))
+        agent.think = args.think
+    elif not args.think:
+        agent.think = saved_thinking(model, options)
 
     if args.prompt:
         if agent.run(" ".join(args.prompt)) is False:
@@ -2804,23 +3127,56 @@ def main():
                         else:
                             print(dim("Conversation cleared. ") + instructions_status(agent.instructions))
                     elif cmd in ("/model", "/models"):
-                        name = rest.strip()
+                        name, _, level = rest.strip().partition(" ")
+                        level = level.strip().lower()
+                        chooser = screen.choose if screen.active else pick
                         if not name:
-                            name = pick_model(agent.model, chooser=screen.choose if screen.active else pick)
+                            name = pick_model(agent.model, chooser=chooser)
+                            if not name:
+                                continue
                         elif name not in list_models():
                             print(red(f"{name} isn't installed.") + dim(" Run /model to pick from the installed ones."))
                             continue
-                        if name and name != agent.model:
+                        options, default = thinking_options(name)
+                        if level and level != "default" and level not in options:
+                            print(red(f"{name} doesn't offer thinking level {level}.") + dim(
+                                f" It offers: {', '.join(['default'] + options)}." if options
+                                else " It has no thinking levels to choose in Ollama."))
+                            continue
+                        if name != agent.model:
                             agent.model = name
+                            agent.think = saved_thinking(name, options)
                             save_state(model=name)
-                            if screen.active:
-                                screen.draw_header()
                             print(dim("Switched to ") + bold(name) + dim(". The conversation carries over; /clear to start fresh."))
-                        else:
-                            print(dim(f"Model: {agent.model}"))
+                        if level:
+                            agent.think = None if level == "default" else level
+                            save_thinking(name, agent.think)
+                        elif options and not rest.strip():
+                            chosen, think = pick_thinking(name, agent.think, options, default, chooser=chooser)
+                            if chosen:
+                                agent.think = think
+                                save_thinking(name, think)
+                        if screen.active:
+                            screen.draw_header()
+                        print(dim("Model: ") + bold(agent.model) + dim(
+                            f" · thinking: {thinking_label(agent)}" if options else " · no thinking levels to choose"))
                     elif cmd == "/yolo":
                         tools.auto_approve, tools.auto = not tools.auto_approve, False
                         print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))
+                    elif cmd == "/handoff":
+                        try:
+                            handoff(agent, rest.strip(), screen.run_agent)
+                        except KeyboardInterrupt:
+                            print(yellow("\nInterrupted. /handoff stopped."))
+                        except RuntimeError as e:
+                            print(red(f"Model error: {e}"))
+                    elif cmd == "/repair":
+                        try:
+                            repair(agent, rest.strip(), screen.run_agent)
+                        except KeyboardInterrupt:
+                            print(yellow("\nInterrupted. /repair stopped."))
+                        except RuntimeError as e:
+                            print(red(f"Model error: {e}"))
                     elif cmd == "/plan":
                         tools.plan = not tools.plan
                         print(dim("Plan mode on: the model can read and search but not change anything, and will "

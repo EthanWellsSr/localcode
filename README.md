@@ -52,9 +52,13 @@ localcode --check './node_modules/.bin/tsc --noEmit' 'Update the announcements s
 
 Writes, edits, shell commands and web fetches show a diff, the command or the URL and ask before running: `[Y]es / [n]o / [a]lways for this tool`. Enter accepts; `a` remembers that tool for the current session. The status line shows the approval mode; `/status` also lists tools you've allowed for the session.
 
-Auto mode is on by default. It approves actions that are clearly safe and still asks about the rest. It approves writes and edits inside the project (but not in `.git`), web fetches, and commands that only read (`ls`, `cat`, `grep`, `find`, …), git queries (`status`, `diff`, `log`, `show`, …), `git add`, `git commit` with a message, and test or build runs (`pytest`, `npm test`, `cargo test`, `go test`, `make test`, …), chained with `&&`, `||`, `;` or `|`. A plain `git push` (optionally `-u origin <branch>`) is approved only when your own latest message asks to push, such as "commit and push"; the model deciding to push by itself still asks. It still asks about anything that names a path outside the project, uses redirects, `$` variables or command substitution, force-pushes, deletes branches or tags, amends commits, deletes files, installs, or runs other scripts. Use `--no-auto` or `/auto` to turn auto mode off. Test runs execute your project's code, so use localcode only in projects you trust.
+Auto mode is on by default. It approves actions that are clearly safe and still asks about the rest. It approves writes and edits inside the project (but not in `.git`), web fetches, and commands that only read (`ls`, `cat`, `grep`, `find`, …), git queries (`status`, `diff`, `log`, `show`, …), `git add`, `git commit` with a message, and test or build runs (`pytest`, `npm test`, `cargo test`, `go test`, `make test`, …), chained with `&&`, `||`, `;` or `|`. A plain `git push` (optionally `-u origin <branch>`) is approved only when your own latest message asks to push, such as "commit and push"; the model deciding to push by itself still asks. It still asks about anything that names a path outside the project, uses redirects, `$` variables or command substitution, force-pushes, deletes branches or tags, amends commits, deletes files, installs, or runs other scripts. Reading, listing or searching files outside the project asks in every mode except `/yolo`, since a web fetch could otherwise send what was read elsewhere. Use `--no-auto` or `/auto` to turn auto mode off. Test runs execute your project's code, so use localcode only in projects you trust.
 
 `--yolo` (or `/yolo`) approves everything, including risky commands.
+
+`/repair <command>` (for example `/repair pytest`) runs the command, and while it fails, gives the output to the model to find and fix the cause; then it runs the command again. It stops when the command passes, after 5 fix attempts, or when an attempt changes no files. You typed the command, so it runs like a `!` command without asking; the model's edits and commands go through the usual approvals. The command's output doesn't count as your words, so text like "push" in it doesn't let auto mode push. Ctrl-C stops the loop. It isn't available in plan mode.
+
+`/handoff` asks the model to write `handoff.md` for another session, or another model, to continue from: the goal, status, what's done, ordered next steps, decisions and gotchas, how to verify, and open questions. localcode gathers the session's requests, their outcomes, the files they changed and the Git state itself and gives them to the model, so they're included even after the history has been compacted. The model checks the current diff before writing, and the write goes through the usual approvals. When a project has a `handoff.md`, the welcome screen says so; ask the model to continue from it.
 
 Plan mode (`/plan`) is for when you want to hear the model's plan before anything changes. While it's on, the model can read files, search, fetch pages and run read-only commands, and it's told to reply with what it understood and what it would do. Writes, edits, installs, test runs, git changes and other commands are refused, whatever the approval mode. The status line shows when it's on; `/plan` again lets the model make changes. Smaller models don't always follow "confirm before you act" in a message, so use plan mode when it matters.
 
@@ -95,12 +99,14 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 
 | Command | |
 | --- | --- |
-| `/model` | Open the model picker, or `/model <name>` to switch straight to one |
+| `/model` | Open the model picker, then the thinking level when the model has one; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
 | `/clear` | Start a fresh conversation (re-reads `AGENTS.md`) |
+| `/handoff [path]` | Have the model write `handoff.md` (or `path`) so another session can pick up the work |
+| `/repair <command>` | Run a command; while it fails, the model fixes the project and localcode runs it again (up to 5 attempts) |
 | `/plan` | Toggle plan mode: the model can only read and search, and replies with a plan |
 | `/auto` | Toggle auto mode: approve safe edits, commands and fetches, ask about the rest |
 | `/yolo` | Toggle auto-approve for everything, including risky commands |
@@ -147,6 +153,21 @@ When a conversation nears the context window (about 75% of `LOCALCODE_NUM_CTX`, 
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 
 ## Model notes
+
+### Thinking levels
+
+When the model you pick in `/model` can think, a second picker sets how much. localcode asks Ollama for the model's own list: Ollama 0.34.3 and later report each model's thinking values and default in `/api/show`, so the choices always match what the model accepts. Examples:
+
+| Model family | Choices | Ollama's default |
+|---|---|---|
+| gpt-oss | low, medium, high effort (can't turn thinking off) | medium |
+| Qwen 3.8 | off, low, medium, extra-high effort | medium |
+| Glimmer | off, low, medium, high, max effort | high |
+| Gemma 4, GLM 4.7, MiMo, Cohere, LFM 3, Laguna, Nemotron 3 Nano, Qwen 3.5 and the thinking variants of Qwen 3, Qwen 3 VL, DeepSeek 3.1 and Cogito | on, off | on |
+| Nemotron 3.5 Nano and Super | on, off, medium | on |
+| Models that always think (OLMo 3 Think) or never do | none: the second picker is skipped | |
+
+On an older Ollama, gpt-oss gets low, medium and high, other thinking models get on and off. The picker marks Ollama's default. The level is saved per model, shown in the status line and `/status`, and can be set directly with `/model gpt-oss:20b high` or, for one run, `--think low`. `--direct-tools` turns thinking off whatever the level.
 
 `--direct-tools` is an opt-in mode for models that describe tool calls in prose or get stuck before sending one. It uses minimal reasoning and zero temperature. After reading source files, the model's next reply must be a JSON tool call or final answer. The flag applies to the launch, so you can run Gemma separately from your usual GPT-OSS session.
 
