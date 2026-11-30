@@ -97,7 +97,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 
 | Command | |
 | --- | --- |
-| `/model` | Open the model picker, or `/model <name>` to switch straight to one |
+| `/model` | Open the model picker, then the thinking level when the model has one; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS) |
@@ -150,6 +150,10 @@ When a conversation nears the context window (about 75% of `LOCALCODE_NUM_CTX`, 
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 
 ## Model notes
+
+### Thinking levels
+
+When the model you pick in `/model` can think, a second picker sets how much. localcode asks Ollama which models can think, so the choices match the model: gpt-oss offers low, medium and high effort, other thinking models offer on and off, and every model offers its own default. Models that can't think skip the second picker. The level is saved per model, shown in the status line and `/status`, and can be set directly with `/model gpt-oss:20b high` or, for one run, `--think low`. `--direct-tools` turns thinking off whatever the level.
 
 `--direct-tools` is an opt-in mode for models that describe tool calls in prose or get stuck before sending one. It uses minimal reasoning and zero temperature. After reading source files, the model's next reply must be a JSON tool call or final answer. The flag applies to the launch, so you can run Gemma separately from your usual GPT-OSS session.
 

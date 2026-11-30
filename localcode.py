@@ -1358,6 +1358,7 @@ class Agent:
         self.model = model
         self.tools = tools
         self.direct_tools = direct_tools
+        self.think = None  # thinking level from /model (a THINK_VALUES key), or None for the model's default
         self.checks = checks
         self.show_stats = True
         self.reset()
@@ -1474,6 +1475,8 @@ class Agent:
         self.compaction = (recapped, shortened)
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX}}
+        if self.think and not self.direct_tools:
+            payload["think"] = THINK_VALUES[self.think]
         if self.direct_tools:
             payload["think"] = False
             payload["options"]["temperature"] = 0
@@ -1771,6 +1774,52 @@ def model_details():
 
 
 
+THINK_VALUES = {"low": "low", "medium": "medium", "high": "high", "on": True, "off": False}
+THINK_LABELS = {"low": "Low effort · fastest replies", "medium": "Medium effort",
+                "high": "High effort · slowest, most thorough", "on": "Thinking on", "off": "Thinking off · faster replies"}
+
+
+def thinking_options(model):
+    """The thinking levels Ollama offers for a model, asked live: [] when it can't think.
+
+    Ollama lists "thinking" among a model's capabilities. gpt-oss takes an effort level (low, medium, high);
+    other thinking models turn it on or off."""
+    try:
+        info = ollama("/api/show", {"model": model})
+    except (urllib.error.URLError, OSError, ValueError):
+        return []
+    if "thinking" not in info.get("capabilities", []):
+        return []
+    if info.get("model_info", {}).get("general.architecture") == "gptoss":
+        return ["low", "medium", "high"]
+    return ["on", "off"]
+
+
+def saved_thinking(model, options):
+    """The level saved for this model, if the model still offers it."""
+    level = load_state().get("thinking", {}).get(model)
+    return level if level in options else None
+
+
+def save_thinking(model, level):
+    levels = {k: v for k, v in load_state().get("thinking", {}).items() if k != model}
+    save_state(thinking={**levels, **({model: level} if level else {})})
+
+
+def pick_thinking(model, current, options, chooser=pick):
+    """Choose a thinking level from options. Returns (chosen, level); level None means the model's default."""
+    choices = [None] + options
+    rows = [("Model default" if c is None else THINK_LABELS[c]) + ("  (current)" if c == current else "")
+            for c in choices]
+    i = chooser(rows, choices.index(current) if current in choices else 0,
+                f"Thinking level for {model} · Esc keeps the current one")
+    return (False, current) if i is None else (True, choices[i])
+
+
+def thinking_label(agent):
+    return THINK_LABELS[agent.think].split(" · ")[0] if agent.think else "Model default"
+
+
 def pick_model(current, chooser=pick):
     models = model_details()
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
@@ -1965,7 +2014,8 @@ def show_status(agent):
     pct = round(100 * agent.ctx_used / NUM_CTX) if NUM_CTX else 0
     print(bold("Session"))
     for label, value in [
-        ("Version", VERSION), ("Model", agent.model), ("Ollama", OLLAMA_HOST),
+        ("Version", VERSION), ("Model", agent.model), ("Thinking", thinking_label(agent) + " (/model to change)"),
+        ("Ollama", OLLAMA_HOST),
         ("Workspace", str(agent.tools.root)),
         ("Instructions", str(agent.instructions) if agent.instructions else "No project instructions"),
         ("Context", f"{fmt_tokens(agent.ctx_used)} / {fmt_tokens(NUM_CTX)} ({pct}%)"),
@@ -2448,6 +2498,8 @@ class Screen:
         approvals = {"yolo": yellow("auto-approve"), "auto": cyan("auto mode"),
                      "ask": green("ask to edit")}[a.tools.approvals()]
         model = abbreviate(a.model, max(4, self.w // 3))
+        if a.think:
+            model += " " + dim(f"think {a.think}")
         parts = [model] + ([yellow("plan mode")] if a.tools.plan else []) + [approvals, color(f"ctx {pct}%")]
         if self.w >= 80:
             filled = min(8, max(0, round(pct * 8 / 100)))
@@ -2869,6 +2921,8 @@ def main():
                     help="use minimal reasoning and constrain the next reply after a source read")
     ap.add_argument("--check", action="append", default=[], metavar="COMMAND",
                     help="run a selected verification command after edits (repeatable, without a shell)")
+    ap.add_argument("--think", type=str.lower, metavar="LEVEL",
+                    help="thinking level if the model offers one: low, medium or high (gpt-oss), on or off, or default")
     ap.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     args = ap.parse_args()
     root = Path(args.cwd).expanduser().resolve()
@@ -2902,6 +2956,14 @@ def main():
 
     tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
     agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks)
+    options = thinking_options(model)
+    if args.think and args.think != "default":
+        if args.think not in options:
+            sys.exit(red(f"{model} doesn't offer thinking level {args.think}.") + (
+                f" It offers: {', '.join(['default'] + options)}." if options else " It has no thinking levels in Ollama."))
+        agent.think = args.think
+    elif not args.think:
+        agent.think = saved_thinking(model, options)
 
     if args.prompt:
         if agent.run(" ".join(args.prompt)) is False:
@@ -2959,20 +3021,39 @@ def main():
                         else:
                             print(dim("Conversation cleared. ") + instructions_status(agent.instructions))
                     elif cmd in ("/model", "/models"):
-                        name = rest.strip()
+                        name, _, level = rest.strip().partition(" ")
+                        level = level.strip().lower()
+                        chooser = screen.choose if screen.active else pick
                         if not name:
-                            name = pick_model(agent.model, chooser=screen.choose if screen.active else pick)
+                            name = pick_model(agent.model, chooser=chooser)
+                            if not name:
+                                continue
                         elif name not in list_models():
                             print(red(f"{name} isn't installed.") + dim(" Run /model to pick from the installed ones."))
                             continue
-                        if name and name != agent.model:
+                        options = thinking_options(name)
+                        if level and level != "default" and level not in options:
+                            print(red(f"{name} doesn't offer thinking level {level}.") + dim(
+                                f" It offers: {', '.join(['default'] + options)}." if options
+                                else " It has no thinking levels in Ollama."))
+                            continue
+                        if name != agent.model:
                             agent.model = name
+                            agent.think = saved_thinking(name, options)
                             save_state(model=name)
-                            if screen.active:
-                                screen.draw_header()
                             print(dim("Switched to ") + bold(name) + dim(". The conversation carries over; /clear to start fresh."))
-                        else:
-                            print(dim(f"Model: {agent.model}"))
+                        if level:
+                            agent.think = None if level == "default" else level
+                            save_thinking(name, agent.think)
+                        elif options and not rest.strip():
+                            chosen, think = pick_thinking(name, agent.think, options, chooser=chooser)
+                            if chosen:
+                                agent.think = think
+                                save_thinking(name, think)
+                        if screen.active:
+                            screen.draw_header()
+                        print(dim("Model: ") + bold(agent.model) + dim(
+                            f" · thinking: {thinking_label(agent)}" if options else " · no thinking levels"))
                     elif cmd == "/yolo":
                         tools.auto_approve, tools.auto = not tools.auto_approve, False
                         print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))
