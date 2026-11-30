@@ -238,6 +238,16 @@ def run_process(command, cwd, timeout, shell=False):
         raise
 
 
+def crlf(data):
+    """Whether every line of a file's bytes ends with CRLF. Mixed files are edited as they are."""
+    return b"\n" in data and data.count(b"\r\n") == data.count(b"\n")
+
+
+def keep_line_endings(text, data):
+    """New file text with the CRLF line endings of the file's current bytes, when it uses them throughout."""
+    return text.replace("\r\n", "\n").replace("\n", "\r\n") if data is not None and crlf(data) else text
+
+
 def clip_output(text, limit):
     """Keep the start and the end of long output on whole lines; failures and summaries are usually at the end."""
     if len(text) <= limit:
@@ -570,7 +580,7 @@ class Tools:
                 if self.full_reads.get(path) != fingerprint:
                     return (f"Error: no current full read of {self.rel(path)}. No files changed."
                             + self.replacement_hint(path, old))
-            changes[path] = (old, item["content"].encode())
+            changes[path] = (old, keep_line_endings(item["content"], old).encode())
         changes = {path: pair for path, pair in changes.items() if pair[0] != pair[1]}
         if not changes:
             return "No changes: the batch matches the current files."
@@ -621,12 +631,13 @@ class Tools:
 
     def write_file(self, path, content):
         p = self.resolve(path)
-        old = p.read_text(errors="replace") if p.is_file() else ""
-        print_diff(old, content, self.rel(p))
+        data = p.read_bytes() if p.is_file() else None
+        content = keep_line_endings(content, data)
+        print_diff((data or b"").decode(errors="replace"), content, self.rel(p))
         if not self.confirm("write_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the write."
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_bytes(content.encode())
         self.applied_edits.pop(p, None)
         return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}"
 
@@ -634,7 +645,16 @@ class Tools:
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} does not exist. Use write_file to create it."
-        text = p.read_text(errors="replace")
+        data = p.read_bytes()
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            return (f"Error: {self.rel(p)} isn't UTF-8 text, so edit_file can't change it without altering other "
+                    "bytes. No changes made.")
+        windows = crlf(data)
+        if windows:  # match and edit with plain newlines, then write the file back with CRLF
+            text = text.replace("\r\n", "\n")
+            old_string, new_string = old_string.replace("\r\n", "\n"), new_string.replace("\r\n", "\n")
         operation = (old_string, new_string, bool(replace_all))
         next_step = "Continue with any remaining changes, then use diff to verify."
         count = text.count(old_string)
@@ -643,16 +663,16 @@ class Tools:
             if applied and applied[0] == operation and applied[1] == sha256(text.encode()).digest():
                 return f"Already applied: {self.rel(p)}. {next_step}"
             self.seen = {k: v for k, v in self.seen.items() if k[0] != p}
-            return "Error: old_string not found." + self.replacement_hint(p, p.read_bytes())
+            return "Error: old_string not found." + self.replacement_hint(p, data)
         if count > 1 and not replace_all:
             return (f"Error: old_string appears {count} times. Include more surrounding lines to make it unique, "
                     "or use replace_all when all matches should change."
-                    + self.replacement_hint(p, p.read_bytes()))
+                    + self.replacement_hint(p, data))
         new = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
         print_diff(text, new, self.rel(p))
         if not self.confirm("edit_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the edit."
-        p.write_text(new)
+        p.write_bytes((new.replace("\n", "\r\n") if windows else new).encode())
         self.applied_edits[p] = (operation, sha256(new.encode()).digest())
         line = text.count("\n", 0, text.index(old_string)) + 1
         where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
