@@ -1003,6 +1003,30 @@ def coerce(value):
         return value
 
 
+def loads_lenient(text):
+    """json.loads, retried without a code fence and trailing commas. Raises the original JSONDecodeError."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        body = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+        body = re.sub(r",\s*([}\]])", r"\1", body)
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            raise error from None
+
+
+def tool_arguments(name, args):
+    """A tool call's arguments as a dict, or an error message for the model when they aren't valid JSON."""
+    if not isinstance(args, str):
+        return args, None
+    try:
+        return loads_lenient(args), None
+    except json.JSONDecodeError as e:
+        return None, (f"Error: the arguments for {name} are not valid JSON ({e.msg} at line {e.lineno} column "
+                      f"{e.colno}), so the tool didn't run. Send the call again with the arguments as one JSON object.")
+
+
 def parse_text_tool_calls(text):
     """Fallback for models that print tool calls as text instead of using native tool calls.
 
@@ -1029,21 +1053,19 @@ def parse_text_tool_calls(text):
             continue
         i = text.find("{", end)
         if isinstance(obj, dict) and obj.get("name") in TOOL_NAMES:
-            args = obj.get("arguments", obj.get("parameters", {}))
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    continue
-            calls.append({"function": {"name": obj["name"], "arguments": args}})
+            # Arguments that aren't valid JSON are kept as text, so the model hears why the call failed.
+            calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
+    if not calls:
+        obj = bare_json_object(text)  # a whole reply with a trailing comma doesn't decode above
+        if obj and obj.get("name") in TOOL_NAMES:
+            calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
     return calls or unnamed_tool_call(text)
 
 
 def bare_json_object(text):
     """The JSON object a reply consists of (optionally in a code fence), or None."""
-    body = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     try:
-        obj = json.loads(body)
+        obj = loads_lenient(text.strip())
     except json.JSONDecodeError:
         return None
     return obj if isinstance(obj, dict) else None
@@ -1265,17 +1287,13 @@ class Agent:
             after_read = False
             for call in tool_calls:
                 fn = call.get("function", {})
-                name, args = fn.get("name", ""), fn.get("arguments", {})
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except json.JSONDecodeError:
-                        args = {}
+                name = fn.get("name", "")
+                args, error = tool_arguments(name, fn.get("arguments", {}))
                 preview = ", ".join(f"{k}={json.dumps(v)[:60]}" for k, v in args.items()
                                     if k not in ("content", "old_string", "new_string", "files")) \
                     if isinstance(args, dict) else "invalid arguments"
                 print(cyan(f"● {name}") + dim(f"({preview})"))
-                result = str(self.tools.call(name, args, model=model))
+                result = error or str(self.tools.call(name, args, model=model))
                 changed = changed or (
                     name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
