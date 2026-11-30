@@ -209,14 +209,48 @@ def page_text(body, content_type, url):
 SHELL = shutil.which("bash")  # shell commands run in bash, as the bash tool tells the model; else /bin/sh
 
 
+BACKGROUND_GROUPS = set()  # process groups whose commands left jobs running; stopped when localcode exits
+
+
+@atexit.register
+def stop_background():
+    for group in BACKGROUND_GROUPS:
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except OSError:
+            pass
+
+
 def run_process(command, cwd, timeout, shell=False):
     """Run a command without stdin in its own process group, killing the whole group on timeout or Ctrl-C.
 
-    Returns (exit code, or None when it timed out, and the combined stdout and stderr so far).
+    Returns (exit code, or None when it timed out, and the combined stdout and stderr so far). When the command
+    exits but leaves background jobs running (a dev server started with &), it returns right away with a note;
+    those jobs keep running until localcode exits, and their later output is discarded.
     """
     proc = subprocess.Popen(command, shell=shell, executable=SHELL if shell else None, cwd=cwd,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            errors="replace", start_new_session=True)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    chunks, collecting, closed = [], [True], threading.Event()
+
+    def drain():
+        # Read in a thread so the pipe never fills, even after we stop collecting for a background job.
+        fd = proc.stdout.fileno()
+        while True:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            if collecting[0]:
+                chunks.append(data)
+        proc.stdout.close()
+        closed.set()
+
+    def output():
+        collecting[0] = False
+        return b"".join(chunks).decode(errors="replace")
 
     def kill_group():
         try:
@@ -224,19 +258,23 @@ def run_process(command, cwd, timeout, shell=False):
         except OSError:
             pass
 
+    threading.Thread(target=drain, daemon=True).start()
     try:
-        output, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, output
-    except subprocess.TimeoutExpired:
-        kill_group()
         try:
-            output, _ = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:  # a process that left the group still holds the output pipe
-            proc.kill()
-            proc.stdout.close()
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group()
+            closed.wait(5)  # a process that left the group may still hold the pipe; keep what arrived
             proc.wait()
-            output = ""
-        return None, output or ""
+            return None, output()
+        if closed.wait(1):
+            return code, output()
+        # The command is done, but something it started in the background still holds the output pipe.
+        BACKGROUND_GROUPS.add(proc.pid)
+        text = output()
+        return code, (text + ("" if text.endswith("\n") or not text else "\n")
+                      + "[localcode: the command exited, but jobs it started in the background are still running; "
+                        "they stop when localcode exits]\n")
     except BaseException:
         kill_group()  # in its own session, the command doesn't get the terminal's Ctrl-C
         proc.kill()
