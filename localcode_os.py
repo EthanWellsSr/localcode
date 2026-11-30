@@ -143,12 +143,13 @@ if WINDOWS:
                                           ctypes.POINTER(wintypes.DWORD))
     _ReadConsoleInput = _api("ReadConsoleInputW", wintypes.BOOL, wintypes.HANDLE, ctypes.POINTER(_INPUT_RECORD),
                              wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
-    _OpenClipboard = _api("OpenClipboard", wintypes.BOOL, wintypes.HWND)
     _GlobalAlloc = _api("GlobalAlloc", wintypes.HGLOBAL, wintypes.UINT, ctypes.c_size_t)
     _GlobalLock = _api("GlobalLock", wintypes.LPVOID, wintypes.HGLOBAL)
     _GlobalUnlock = _api("GlobalUnlock", wintypes.BOOL, wintypes.HGLOBAL)
     _GlobalFree = _api("GlobalFree", wintypes.HGLOBAL, wintypes.HGLOBAL)
     _u32 = ctypes.WinDLL("user32", use_last_error=True)
+    _OpenClipboard = _u32.OpenClipboard
+    _OpenClipboard.restype, _OpenClipboard.argtypes = wintypes.BOOL, [wintypes.HWND]
     _EmptyClipboard = _u32.EmptyClipboard
     _CloseClipboard = _u32.CloseClipboard
     _SetClipboardData = _u32.SetClipboardData
