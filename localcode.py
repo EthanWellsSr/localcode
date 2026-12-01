@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -3028,6 +3029,17 @@ def ask_yes(question):
         return False
 
 
+def _remove_readonly_install_file(remove, path, error):
+    """Retry unlinking a read-only file after clearing its Windows read-only bit."""
+    if remove is not os.unlink or not isinstance(error[1], PermissionError):
+        raise error[1]
+    mode = os.lstat(path).st_mode
+    if not stat.S_ISREG(mode) or mode & stat.S_IWRITE:
+        raise error[1]
+    os.chmod(path, mode | stat.S_IWRITE)
+    remove(path)
+
+
 def uninstall():
     """Remove a default one-line installation."""
     if WINDOWS:
@@ -3061,7 +3073,7 @@ def uninstall():
             return 0
         if source.resolve() != source or launcher.resolve() != launcher:
             raise ValueError("an installation path changed during confirmation")
-        shutil.rmtree(source)
+        shutil.rmtree(source, onerror=_remove_readonly_install_file if WINDOWS else None)
         print(f"Removed {source}")
         launcher.unlink()
         print(f"Removed {launcher}")
