@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | 
 
 Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download `gpt-oss:20b` (about 13 GB) if you have no models.
 
-localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. To uninstall, delete that folder and the `localcode` command (`~/.local/bin/localcode`, or `%LOCALAPPDATA%\localcode` on Windows).
+localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. Run `localcode --uninstall` to remove a default installation.
 
 For `/copy` on Linux, install `xclip` (X11) or `wl-clipboard` (Wayland). Ubuntu 22.04 and later work; Ubuntu 20.04's Python 3.8 is too old.
 
@@ -206,4 +206,4 @@ The default is `gpt-oss:20b` (`ollama pull gpt-oss:20b`). It's a mixture-of-expe
 
 No runtime dependencies are needed.
 
-The suite uses simulated Ollama responses and a real POSIX pseudo-terminal to check commands, pasted multi-line Unicode text, scrollback, resizing, and terminal restoration. It runs without Ollama or downloaded models. Live model performance and macOS terminal appearance should still be checked on your Mac.
+There are no unit tests for now, per `AGENTS.md`. GitHub Actions runs Windows and installer smoke checks defined in `.github/workflows`.

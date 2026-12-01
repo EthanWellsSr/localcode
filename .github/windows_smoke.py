@@ -7,6 +7,8 @@ one-shot and plain REPL sessions against a fake Ollama server) and prints one PA
 
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -167,6 +169,30 @@ plain = subprocess.run([sys.executable, str(REPO / "localcode.py"), "--plain"], 
 check("plain REPL: thinking level, answer and /status", "High effort" in plain.stdout
       and "plain answer" in plain.stdout and "Thinking" in plain.stdout,
       plain.stdout[-400:] + plain.stderr[-400:])
+
+# ---------------------------------------------------------------- installed CLI maintenance
+
+with tempfile.TemporaryDirectory() as temp:
+    appdata = Path(temp).resolve()
+    source = appdata / "localcode" / "src"
+    launcher = appdata / "localcode" / "bin" / "localcode.cmd"
+    source.mkdir(parents=True)
+    launcher.parent.mkdir()
+    for name in ("localcode.py", "localcode_os.py", "localcode_ui.py"):
+        shutil.copy2(REPO / name, source / name)
+    launcher.write_text("@echo off\nrem localcode launcher, written by install.ps1.\n", encoding="ascii")
+    readonly = source / "readonly"
+    readonly.write_text("Read-only Git object fixture", encoding="ascii")
+    readonly.chmod(stat.S_IREAD)
+    # The runner has no interactive console. Answer Yes at the confirmation boundary.
+    confirm = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import localcode; "
+               "localcode.ask_yes = lambda _: True; sys.exit(localcode.main())")
+    removed = subprocess.run([sys.executable, "-c", confirm, str(source), "--uninstall"],
+                             env=dict(env, LOCALAPPDATA=str(appdata)), capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=30)
+    check("uninstall removes a read-only Windows install and its launcher",
+          removed.returncode == 0 and not source.exists() and not launcher.exists(),
+          removed.stdout + removed.stderr)
 
 server.shutdown()
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} checks passed")
