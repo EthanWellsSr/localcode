@@ -1533,9 +1533,17 @@ class Agent:
         self.last_thinking = thinking
         native = bool(tool_calls)
         if not native:
-            reply = bare_json_object(content) if constrain else None
-            if reply is not None and set(reply) == {"answer"} and isinstance(reply["answer"], str):
-                content = reply["answer"]
+            if constrain:
+                reply = bare_json_object(content)
+                if reply is not None and set(reply) == {"answer"} and isinstance(reply["answer"], str):
+                    content = reply["answer"]
+                elif (reply is not None and set(reply) == {"name", "arguments"}
+                      and isinstance(reply["name"], str) and reply["name"] in TOOL_NAMES
+                      and isinstance(reply["arguments"], dict)):
+                    tool_calls = [{"function": reply}]
+                else:
+                    # An incomplete tool envelope is no answer. Let the normal retry handle it.
+                    content = ""
             else:
                 tool_calls = parse_text_tool_calls(content)
         if constrain:
