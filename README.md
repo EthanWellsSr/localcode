@@ -57,7 +57,9 @@ localcode --version
 
 ## Tools the model gets
 
-`read_file`, `read_files` (several files in one call), `write_file`, `edit_file`, `list_dir`, `glob`, `search`, `diff`, `bash`, `web_fetch`.
+`read_file`, `read_files` (several files in one call), `write_file`, `edit_file`, `replace_lines`, `list_dir`, `glob`, `search`, `diff`, `bash`, `web_fetch`.
+
+`replace_lines` edits a range from a current numbered read and asks the model to reread if the file changed. The repository map gives line numbers for matching named symbols in the files it scans.
 
 Use `search` to find text or regex matches in project files. Use `diff` to inspect Git status and tracked changes compared with `HEAD`; it lists untracked files for follow-up with `read_file`.
 
