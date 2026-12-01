@@ -881,6 +881,7 @@ class Tools:
             except ValueError:
                 cmd_parts = []
             plain = not any(ch in command for ch in "&|;<>`$\n")
+            # Only options that take no value can come before m in the same short-flag group.
             if (model and plain and len(cmd_parts) >= 2 and cmd_parts[:2] == ["git", "commit"]
                     and any(p == "--message" or p.startswith("--message=") or re.match(r"^-[aeinopqsvz]*m", p)
                             for p in cmd_parts[2:])):
@@ -981,8 +982,9 @@ TOOL_SCHEMAS = [
            {"paths": {"type": "array", "items": S}}, ["paths"]),
     schema("write_file", "Create or overwrite a file with the full content.",
            {"path": S, "content": S}, ["path", "content"]),
-    schema("edit_file", "Replace an exact string in a file. old_string must match exactly once "
-           "(unless replace_all). Prefer this over write_file for changes to existing files.",
+    schema("edit_file", "Replace an exact string in a file. Copy the shortest unique text that needs to "
+           "change into old_string, without source line numbers. Set replace_all only to change every match. "
+           "Prefer this over write_file for existing files.",
            {"path": S, "old_string": S, "new_string": S, "replace_all": {"type": "boolean"}},
            ["path", "old_string", "new_string"]),
     schema("apply_files", "Apply related whole-file edits together. First read every existing target in full "
@@ -3057,6 +3059,8 @@ def uninstall():
         if not ask_yes(f"Remove {source} and {launcher}?"):
             print("Uninstall cancelled.")
             return 0
+        if source.resolve() != source or launcher.resolve() != launcher:
+            raise ValueError("an installation path changed during confirmation")
         shutil.rmtree(source)
         print(f"Removed {source}")
         launcher.unlink()
