@@ -741,6 +741,12 @@ class Tools:
             if applied and applied[0] == operation and applied[1] == sha256(text.encode()).digest():
                 return f"Already applied: {self.rel(p)}. {next_step}"
             self.seen = {k: v for k, v in self.seen.items() if k[0] != p}
+            if self.in_project(p) and old_string.startswith(" ") and len(old_string) <= 1000:
+                without_separator = re.sub(r"(?m)^ ", "", old_string)
+                if without_separator and text.count(without_separator) == 1:
+                    return ("Error: old_string not found. It matches once after removing the leading separator "
+                            "space from each line. Retry with this exact old_string and align new_string to it.\n"
+                            + json.dumps(without_separator, ensure_ascii=False))
             return "Error: old_string not found." + self.replacement_hint(p, data)
         if count > 1 and not replace_all:
             return (f"Error: old_string appears {count} times. Include more surrounding lines to make it unique, "
@@ -984,7 +990,8 @@ TOOL_SCHEMAS = [
     schema("write_file", "Create or overwrite a file with the full content.",
            {"path": S, "content": S}, ["path", "content"]),
     schema("edit_file", "Replace an exact string in a file. Copy the shortest unique text that needs to "
-           "change into old_string, without source line numbers. Set replace_all only to change every match. "
+           "change into old_string, omitting the line number and its `| ` separator. "
+           "Set replace_all only to change every match. "
            "Prefer this over write_file for existing files.",
            {"path": S, "old_string": S, "new_string": S, "replace_all": {"type": "boolean"}},
            ["path", "old_string", "new_string"]),
