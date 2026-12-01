@@ -857,7 +857,7 @@ class Tools:
 
         parts = []
         if status.stdout.strip():
-            parts.append("Git status:\n" + status.stdout.strip())
+            parts.append("Git status:\n" + status.stdout.rstrip())
         if changes.stdout.strip():
             parts.append(f"Tracked changes compared with {against}:\n" + changes.stdout.strip())
         if untracked.stdout.strip():
@@ -882,7 +882,7 @@ class Tools:
                 cmd_parts = []
             plain = not any(ch in command for ch in "&|;<>`$\n")
             if (model and plain and len(cmd_parts) >= 2 and cmd_parts[:2] == ["git", "commit"]
-                    and any(p in ("-m", "--message") or p.startswith(("--message=", "-m"))
+                    and any(p == "--message" or p.startswith("--message=") or re.match(r"^-[aeinopqsvz]*m", p)
                             for p in cmd_parts[2:])):
                 cmd_parts += ["--trailer", f"Assisted-by: localcode ({model})"]
                 command = " ".join(shlex.quote(p) for p in cmd_parts)
@@ -2122,6 +2122,7 @@ def show_status(agent):
     for label, value in [
         ("Version", VERSION), ("Model", agent.model), ("Thinking", thinking_label(agent) + " (/model to change)"),
         ("Ollama", OLLAMA_HOST),
+        ("Shell", SHELL_DESCRIPTION),
         ("Workspace", str(agent.tools.root)),
         ("Instructions", str(agent.instructions) if agent.instructions else "No project instructions"),
         ("Context", f"{fmt_tokens(agent.ctx_used)} / {fmt_tokens(NUM_CTX)} ({pct}%)"),
@@ -2178,7 +2179,8 @@ def copy_reply(agent):
         ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
     command = next((c for c in candidates if shutil.which(c[0])), None)
     if command is None:
-        raise ValueError("No clipboard utility found. Use /export to save the conversation instead.")
+        hint = " To enable /copy, install xclip or wl-clipboard." if sys.platform.startswith("linux") else ""
+        raise ValueError("No clipboard utility found." + hint + " Use /export to save the conversation instead.")
     try:
         result = subprocess.run(command, input=reply, text=True, capture_output=True, timeout=5)
     except subprocess.TimeoutExpired:
@@ -3024,6 +3026,47 @@ def ask_yes(question):
         return False
 
 
+def uninstall():
+    """Remove a default one-line installation."""
+    if WINDOWS:
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if not local_app_data or not Path(local_app_data).is_absolute():
+            print(red("Cannot uninstall: LOCALAPPDATA must be an absolute path."), file=sys.stderr)
+            return 1
+        install_root = Path(local_app_data).resolve() / "localcode"
+        source = install_root / "src"
+        launcher = install_root / "bin" / "localcode.cmd"
+        marker = "rem localcode launcher, written by install.ps1."
+    else:
+        local = Path.home().resolve() / ".local"
+        source = local / "share" / "localcode"
+        launcher = local / "bin" / "localcode"
+        marker = "# localcode launcher, written by install.sh."
+
+    if SOURCE_DIR != source:
+        print(red(f"Cannot uninstall from {SOURCE_DIR}. Expected the installer source at {source}."),
+              file=sys.stderr)
+        return 1
+    try:
+        if launcher.resolve() != launcher or not launcher.is_file():
+            raise ValueError(f"expected the installer launcher at {launcher}")
+        with launcher.open(encoding="ascii", errors="replace") as file:
+            file.readline(256)
+            if not file.readline(256).startswith(marker):
+                raise ValueError(f"{launcher} was not created by the localcode installer")
+        if not ask_yes(f"Remove {source} and {launcher}?"):
+            print("Uninstall cancelled.")
+            return 0
+        shutil.rmtree(source)
+        print(f"Removed {source}")
+        launcher.unlink()
+        print(f"Removed {launcher}")
+    except (OSError, RuntimeError, ValueError) as error:
+        print(red(f"Cannot uninstall: {error}"), file=sys.stderr)
+        return 1
+    return 0
+
+
 def update():
     """localcode --update: fast-forward a git install, or replace the files from the latest archive."""
     if (SOURCE_DIR / ".git").exists() and shutil.which("git"):
@@ -3142,11 +3185,15 @@ def main():
     ap.add_argument("--think", type=str.lower, metavar="LEVEL",
                     help="thinking level, if the model offers one (/model lists them): on, off, low, medium, high, "
                          "or default")
-    ap.add_argument("--update", action="store_true", help="update localcode to the latest version and exit")
+    maintenance = ap.add_mutually_exclusive_group()
+    maintenance.add_argument("--update", action="store_true", help="update localcode to the latest version and exit")
+    maintenance.add_argument("--uninstall", action="store_true", help="remove the default localcode installation and exit")
     ap.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     args = ap.parse_args()
     if args.update:
         return update()
+    if args.uninstall:
+        return uninstall()
     root = Path(args.cwd).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"project directory does not exist or is not a directory: {root}")
@@ -3325,4 +3372,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
