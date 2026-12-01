@@ -1365,12 +1365,13 @@ def shortened_result(message, name, args):
 
 
 class Agent:
-    def __init__(self, model, tools, direct_tools=False, checks=()):
+    def __init__(self, model, tools, direct_tools=False, checks=(), stop_on_pass=False):
         self.model = model
         self.tools = tools
         self.direct_tools = direct_tools
         self.think = None  # thinking level from /model ("on", "off" or a named level), or None for the default
         self.checks = checks
+        self.stop_on_pass = stop_on_pass
         self.show_stats = True
         self.reset()
 
@@ -1632,9 +1633,11 @@ class Agent:
         after_read = False
         changed = False
         repairing = False
+        stop_on_pass = self.stop_on_pass and self.checks and not self.tools.plan
+        checked_failures = None
         for _ in range(MAX_STEPS):
             model = self.model
-            verify = bool(self.checks and changed and not self.tools.plan)
+            verify = bool(self.checks and (changed or stop_on_pass) and not self.tools.plan)
             try:
                 content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
             except ContextTooLarge as error:
@@ -1660,7 +1663,7 @@ class Agent:
                 continue
             if not tool_calls:
                 if verify:
-                    failures = self.verify()
+                    failures = self.verify() if checked_failures is None else checked_failures
                     if failures and not repairing:
                         repairing = True
                         print(dim("  └ asking the model to repair the failed checks"))
@@ -1680,6 +1683,7 @@ class Agent:
                                   **({"tool_calls": tool_calls} if native else {}),
                                   **({"thinking": self.last_thinking} if self.last_thinking else {})})
             after_read = False
+            edited_this_turn = False
             for index, call in enumerate(tool_calls):
                 fn = call.get("function", {})
                 name = fn.get("name", "")
@@ -1705,12 +1709,15 @@ class Agent:
                             self.add_tool_result(skipped.get("function", {}).get("name", ""),
                                                  "Interrupted: the user stopped this before it finished.", native)
                         raise
-                if name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied ")):
+                if name in CHANGING_TOOLS and result.startswith(("Wrote ", "Edited ", "Applied ")):
                     repeats.clear()
                     warned = False
                     self.edited = True
+                    edited_this_turn = True
+                if name == "bash":
+                    checked_failures = None  # A shell action can change the project after a check.
                 changed = changed or (
-                    name in ("write_file", "edit_file", "apply_files") and result.startswith(("Wrote ", "Edited ", "Applied "))
+                    edited_this_turn
                     or name == "bash" and result.startswith(("exit code ", "Error: command timed out"))
                     and not is_safe_command(args["command"], self.tools.root, read_only=True))
                 if (name in ("read_file", "read_files") and not result.startswith("Error:")
@@ -1720,6 +1727,13 @@ class Agent:
                 first = result.splitlines()[0] if result else ""
                 print(dim(f"  └ {first[:120]}" + (f"  (+{result.count(chr(10))} lines)" if "\n" in result else "")))
                 self.add_tool_result(name, result, native)
+            if stop_on_pass and edited_this_turn:
+                checked_failures = self.verify()
+                if not checked_failures:
+                    status = "All configured checks passed. Stopped after verification."
+                    self.messages.append({"role": "assistant", "content": status})
+                    print(green(status))
+                    return
             if looping:
                 print(yellow("Stopped: the model kept repeating the same tool call."))
                 return False
@@ -3213,6 +3227,8 @@ def main():
                     help="use minimal reasoning and constrain the next reply after a source read")
     ap.add_argument("--check", action="append", default=[], metavar="COMMAND",
                     help="run a selected verification command after edits (repeatable, without a shell)")
+    ap.add_argument("--stop-on-pass", action="store_true",
+                    help="finish as soon as all --check commands pass after a tool edit")
     ap.add_argument("--think", type=str.lower, metavar="LEVEL",
                     help="thinking level, if the model offers one (/model lists them): on, off, low, medium, high, "
                          "or default")
@@ -3234,6 +3250,8 @@ def main():
         ap.error(f"invalid --check command: {error}")
     if any(not command for command in checks):
         ap.error("--check requires a command")
+    if args.stop_on_pass and not checks:
+        ap.error("--stop-on-pass requires --check")
 
     try:
         installed = list_models()
@@ -3259,7 +3277,7 @@ def main():
         save_state(model=model)
 
     tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
-    agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks)
+    agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks, stop_on_pass=args.stop_on_pass)
     options, _ = thinking_options(model)
     if args.think and args.think != "default":
         if args.think not in options:
