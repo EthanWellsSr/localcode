@@ -20,7 +20,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | iex
 ```
 
-Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download `gpt-oss:20b` (about 13 GB) if you have no models.
+Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download the recommended model for your GPU memory if you have no models: `gemma4:26b-a4b-it-qat` (about 15 GB), or `gemma4:12b-it-qat` (about 7 GB) on machines with less than about 14 GB for the GPU.
 
 localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. Run `localcode --uninstall` to remove a default installation.
 
@@ -125,7 +125,7 @@ Start with a task, or explore before making changes.
 ────────────────────────────────────────────────────────────────────────────────
 ❯ Ask about this project…  / commands
 ────────────────────────────────────────────────────────────────────────────────
-  gpt-oss:20b · ask to edit · ▱▱▱▱▱▱▱▱ 0% context
+  gemma4:26b-a4b-it-qat · ask to edit · ▱▱▱▱▱▱▱▱ 0% context
   / commands · Ctrl-R history · Shift-Enter newline
 ```
 
@@ -184,7 +184,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 
 | Env var | Default |
 | --- | --- |
-| `LOCALCODE_MODEL` | the last model you picked, else `gpt-oss:20b` |
+| `LOCALCODE_MODEL` | the last model you picked, else `gemma4:26b-a4b-it-qat` |
 | `LOCALCODE_NUM_CTX` | `32768` |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_SHOW_THINKING` | off; `1` prints reasoning models' thinking in full |
@@ -212,10 +212,10 @@ When the model you pick in `/model` can think, a second picker sets how much. lo
 
 On an older Ollama, gpt-oss gets low, medium and high, other thinking models get on and off. The picker marks Ollama's default. The level is saved per model, shown in the status line and `/status`, and can be set directly with `/model gpt-oss:20b high` or, for one run, `--think low`. `--direct-tools` turns thinking off whatever the level.
 
-`--direct-tools` is an opt-in mode for models that describe tool calls in prose or get stuck before sending one. It uses minimal reasoning and zero temperature. After reading source files, the model's next reply must be a JSON tool call or final answer. The flag applies to the launch, so you can run Gemma separately from your usual GPT-OSS session.
+`--direct-tools` is an opt-in mode for models that describe tool calls in prose or get stuck before sending one. It uses minimal reasoning and zero temperature. After reading source files, the model's next reply must be a JSON tool call or final answer. The flag applies to the launch, so you can use it for one model without changing your usual session.
 
 ```sh
-localcode -m gemma4:26b-a4b-it-qat --direct-tools
+localcode -m <model> --direct-tools
 ```
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.

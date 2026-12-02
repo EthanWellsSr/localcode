@@ -50,7 +50,7 @@ from localcode_ui import (
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
-DEFAULT_MODEL = "gpt-oss:20b"
+DEFAULT_MODEL = "gemma4:26b-a4b-it-qat"
 VERSION = "1.6.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
@@ -2498,7 +2498,7 @@ class Agent:
         if stats.get("eval_count") and self.placement_checked != self.model:
             self.placement_checked = self.model
             share = gpu_share(self.model)
-            if share is not None and share < 0.98:
+            if share is not None and share < 0.98 and self.model != recommended_model()[0]:
                 where = "entirely on the CPU" if share < 0.02 else f"{100 - round(share * 100)}% on the CPU"
                 print(yellow(f"  ! {self.model} doesn't fit in GPU memory and is running {where}, which is "
                              "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "
@@ -2950,7 +2950,9 @@ def thinking_label(agent):
 
 
 # Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
-RECOMMENDED = [(14.5, DEFAULT_MODEL, 13), (0, "gemma4:12b-it-qat", 7)]
+# gemma4:26b is a mixture of experts (about 4B parameters active per token), so it stays fast even when part of it
+# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely.
+RECOMMENDED = [(14.5, DEFAULT_MODEL, 15), (0, "gemma4:12b-it-qat", 7)]
 
 
 def recommended_model():
@@ -2983,7 +2985,7 @@ def pick_model(current, chooser=pick):
 
     def placement(m):
         fits = fits_gpu(m["size"])
-        return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU, slow")
+        return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU")
 
     best = recommended_model()[0]
     rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
