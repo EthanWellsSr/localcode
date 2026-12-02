@@ -361,6 +361,111 @@ def fuzzy_replace(text, old, new):
     return "\n".join(lines[:i] + new_lines + lines[i + n:]), i + 1, note
 
 
+PATCH_START = ("*** Begin Patch", "*** Update File:", "*** Add File:", "*** Delete File:", "diff --git", "--- ", "@@")
+
+
+def looks_like_patch(text):
+    """Whether text is a diff (unified, git or the *** Begin Patch format) rather than file content."""
+    stripped = text.lstrip()
+    if not stripped.startswith(PATCH_START):
+        return False
+    lines = stripped.split("\n")
+    return (any(l.startswith("@@") for l in lines) or stripped.startswith(("*** Add File:", "*** Delete File:"))
+            or "*** Begin Patch" in lines[0]) and any(l[:1] in "+-" for l in lines[1:] if l)
+
+
+def parse_patch(text, default_path=None):
+    """Split a patch into [(action, path, hunks)], each hunk a (old text, new text) pair.
+
+    Understands unified diffs (--- a/x, +++ b/x, @@ -1,2 +1,3 @@), the *** Begin Patch format with *** Update
+    File / *** Add File / *** Delete File, and bare @@ hunks for default_path. Context lines are in both old and
+    new; blank lines inside a hunk count as context."""
+    files, current, hunk = [], None, None
+
+    def start_file(action, path):
+        nonlocal current, hunk
+        current, hunk = [action, path.strip(), []], None
+        files.append(current)
+
+    def close_hunk():
+        nonlocal hunk
+        if hunk is not None and current is not None and (hunk[0] or hunk[1]):
+            current[2].append(("\n".join(hunk[0]), "\n".join(hunk[1])))
+        hunk = None
+
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.startswith(("*** Begin Patch", "*** End Patch", "*** End of File", "diff --git", "index ")):
+            continue
+        header = re.match(r"\*\*\* (Update|Add|Delete) File: (.+)", line)
+        if header:
+            close_hunk()
+            start_file(header.group(1).lower(), header.group(2))
+            continue
+        if line.startswith("--- "):
+            close_hunk()
+            name = line[4:].split("\t")[0].strip()
+            start_file("update", name[2:] if name.startswith(("a/", "b/")) else name)
+            continue
+        if line.startswith("+++ ") and current is not None and hunk is None:
+            name = line[4:].split("\t")[0].strip()
+            if name != "/dev/null":
+                current[1] = name[2:] if name.startswith(("a/", "b/")) else name
+            if current[1] == "/dev/null":
+                current[0] = "add"
+            continue
+        if line.startswith("*** Move to:"):
+            continue
+        if line.startswith("@@"):
+            close_hunk()
+            if current is None:
+                start_file("update", default_path or "")
+            hunk = ([], [])
+            continue
+        if current is None:
+            if default_path is None or not line[:1] in "+- ":
+                continue
+            start_file("update", default_path)
+        if hunk is None:
+            hunk = ([], [])
+        if line.startswith("+"):
+            hunk[1].append(line[1:])
+        elif line.startswith("-"):
+            hunk[0].append(line[1:])
+        elif line.startswith(" ") or not line:
+            hunk[0].append(line[1:])
+            hunk[1].append(line[1:])
+        elif line.startswith("\\"):  # \ No newline at end of file
+            continue
+        else:  # a context line that lost its leading space
+            hunk[0].append(line)
+            hunk[1].append(line)
+    close_hunk()
+    for f in files:  # trailing blank context lines are usually just the end of the text
+        f[2] = [(old.rstrip("\n") if old.strip() else old, new.rstrip("\n") if old.strip() else new)
+                for old, new in f[2]]
+    return [tuple(f) for f in files if f[1]]
+
+
+def apply_hunks(text, hunks):
+    """Apply patch hunks to text in order. Returns (new text, None) or (None, why a hunk didn't apply)."""
+    for number, (old, new) in enumerate(hunks, 1):
+        if not old.strip():
+            text = text + ("" if text.endswith("\n") or not text else "\n") + new + "\n"
+            continue
+        count = text.count(old)
+        if count == 1:
+            text = text.replace(old, new, 1)
+            continue
+        if count > 1:
+            return None, f"hunk {number} matches {count} places; add more context lines"
+        fuzzy = fuzzy_replace(text, old, new)
+        if not fuzzy:
+            first = next((l for l in old.split("\n") if l.strip()), "")
+            return None, f"hunk {number} doesn't match the file (it starts with {first.strip()[:80]!r})"
+        text = fuzzy[0]
+    return text, None
+
+
 def syntax_error(path, text):
     """Why a Python, JSON or JavaScript file doesn't parse, or None. Other files aren't checked."""
     suffix = path.suffix.lower()
@@ -792,6 +897,16 @@ class Tools:
             if not self.in_project(path) or path in changes or (path.exists() and not path.is_file()):
                 return f"Error: expected a unique project file, got {item['path']}."
             old = path.read_bytes() if path.exists() else None
+            if old is not None and looks_like_patch(item["content"]):
+                # A diff instead of the file's content: apply it rather than replace the file with it.
+                current = old.decode(errors="replace").replace("\r\n", "\n")
+                hunks = [h for _, _, hs in parse_patch(item["content"], item["path"]) for h in hs]
+                patched, problem = apply_hunks(current, hunks)
+                if problem:
+                    return (f"Error: the content for {self.rel(path)} is a diff, and {problem}. No files changed. "
+                            "Send the complete new file content, or use edit_file.")
+                changes[path] = (old, keep_line_endings(patched, old).encode())
+                continue
             if old is not None:
                 fingerprint = sha256(old).digest()
                 if self.full_reads.get(path) != fingerprint:
@@ -853,6 +968,8 @@ class Tools:
     def write_file(self, path, content):
         p = self.resolve(path)
         data = p.read_bytes() if p.is_file() else None
+        if data is not None and looks_like_patch(content):
+            return self.apply_patch(content, path)  # writing the diff itself would destroy the file
         content = keep_line_endings(content, data)
         print_diff((data or b"").decode(errors="replace"), content, self.rel(p))
         if not self.confirm("write_file", self.rel(p), safe=self.in_project(p)):
@@ -931,6 +1048,48 @@ class Tools:
         error = syntax_error(p, text)
         return (f"\nWarning: {self.rel(p)} no longer parses: {error}. Read the lines around it and fix this first."
                 if error else "")
+
+    def apply_patch(self, patch=None, path=None, input=None, diff=None):
+        """Apply a unified diff or *** Begin Patch style patch. Not offered to models as a tool, but models
+        trained on it call it anyway, or put a patch where file content belongs."""
+        patch = patch or input or diff or ""
+        files = parse_patch(patch, path)
+        if not files:
+            return ("Error: no file changes found in the patch. Use edit_file with old_string and new_string, "
+                    "or write_file with the complete content.")
+        changes = {}
+        for action, name, hunks in files:
+            p = self.resolve(name)
+            if not self.in_project(p):
+                return f"Error: {name} is outside the project. No files changed."
+            if action == "delete":
+                return "Error: deleting files with a patch isn't supported; use bash. No files changed."
+            if action == "add" or not p.exists():
+                if p.exists():
+                    return f"Error: {name} already exists. No files changed."
+                changes[p] = (None, "\n".join(new for _, new in hunks).rstrip("\n") + "\n")
+                continue
+            data = p.read_bytes()
+            text = data.decode(errors="replace").replace("\r\n", "\n")
+            new, problem = apply_hunks(text, hunks)
+            if problem:
+                return (f"Error: in {self.rel(p)}, {problem}. No files changed. Read the current lines and retry, "
+                        "or use edit_file.")
+            changes[p] = (data, keep_line_endings(new, data))
+        for p, (data, new) in changes.items():
+            print_diff((data or b"").decode(errors="replace"), new, self.rel(p))
+        names = ", ".join(self.rel(p) for p in changes)
+        if not self.confirm("apply_patch", names, safe=True):
+            return "User denied the patch."
+        warnings = ""
+        for p, (data, new) in changes.items():
+            before = data is not None and syntax_error(p, data.decode(errors="replace"))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(new.encode())
+            self.applied_edits.pop(p, None)
+            self.full_reads.pop(p, None)
+            warnings += self.parse_warning(p, new, before)
+        return f"Patched {names}. Continue with any remaining changes, then use diff to verify." + warnings
 
     def list_dir(self, path="."):
         p = self.resolve(path)
@@ -1120,22 +1279,92 @@ class Tools:
         return out
 
     def call(self, name, args, *, model=None):
+        name = TOOL_NAME_ALIASES.get(name, name)
         fn = getattr(self, name, None)
-        if name not in TOOL_NAMES or fn is None:
+        if name not in TOOL_NAMES + HIDDEN_TOOLS or fn is None:
             return f"Error: unknown tool {name}. Available: {', '.join(TOOL_NAMES)}"
         if not isinstance(args, dict):
             return "Error: arguments must be a JSON object"
+        args, ignored = normalize_args(name, args)
         if self.plan and not (name in READ_ONLY_TOOLS or (
                 name == "bash" and is_safe_command(str(args.get("command", "")), self.root, read_only=True))):
             return PLAN_REFUSAL
+        note = f"\n(Ignored unknown arguments: {', '.join(ignored)}.)" if ignored else ""
         try:
             if name == "bash":
-                return self.bash(**args, model=model)
-            return fn(**args)
+                return self.bash(**args, model=model) + note
+            return fn(**args) + note
         except TypeError as e:
             return f"Error: bad arguments for {name}: {e}"
         except Exception as e:
             return f"Error: {type(e).__name__}: {e}"
+
+
+HIDDEN_TOOLS = ["apply_patch"]  # callable, but not offered in the tool list
+TOOL_NAME_ALIASES = {
+    "read": "read_file", "cat": "read_file", "open_file": "read_file", "view_file": "read_file", "view": "read_file",
+    "write": "write_file", "create_file": "write_file", "create": "write_file",
+    "edit": "edit_file", "str_replace": "edit_file", "replace": "edit_file", "replace_in_file": "edit_file",
+    "str_replace_editor": "edit_file", "patch": "apply_patch", "apply_diff": "apply_patch",
+    "grep": "search", "rg": "search", "search_files": "search", "find": "glob", "find_files": "glob",
+    "ls": "list_dir", "list_files": "list_dir", "list_directory": "list_dir",
+    "shell": "bash", "run": "bash", "exec": "bash", "terminal": "bash", "run_command": "bash", "execute": "bash",
+    "fetch": "web_fetch", "git_diff": "diff",
+}
+ARG_ALIASES = {
+    "*": {"file_path": "path", "filepath": "path", "file": "path", "filename": "path", "file_name": "path"},
+    "read_file": {"start_line": "offset", "line_start": "offset", "start": "offset", "from_line": "offset",
+                  "line": "offset", "lines": "limit", "max_lines": "limit", "num_lines": "limit", "count": "limit",
+                  "name": "symbol", "function": "symbol", "symbol_name": "symbol", "class_name": "symbol"},
+    "read_files": {"files": "paths", "file_paths": "paths", "path": "paths", "filenames": "paths"},
+    "edit_file": {"old": "old_string", "old_str": "old_string", "old_text": "old_string", "search": "old_string",
+                  "find": "old_string", "original": "old_string", "new": "new_string", "new_str": "new_string",
+                  "new_text": "new_string", "replace": "new_string", "replacement": "new_string",
+                  "all": "replace_all", "replaceAll": "replace_all"},
+    "write_file": {"text": "content", "contents": "content", "data": "content", "code": "content",
+                   "new_content": "content", "file_content": "content"},
+    "search": {"pattern": "query", "regex": "query", "text": "query", "term": "query", "q": "query",
+               "glob": "include", "file_pattern": "include", "dir": "path", "directory": "path"},
+    "glob": {"glob": "pattern", "query": "pattern", "name": "pattern", "dir": "path", "directory": "path"},
+    "list_dir": {"dir": "path", "directory": "path", "folder": "path"},
+    "bash": {"cmd": "command", "script": "command", "shell": "command", "commands": "command"},
+    "web_fetch": {"link": "url", "href": "url", "uri": "url"},
+}
+END_ALIASES = ("end_line", "line_end", "end", "to_line", "last_line")
+
+
+def normalize_args(name, args):
+    """Map argument names models commonly use for a tool to its real ones (file_path -> path, cmd -> command,
+    start_line/end_line -> offset/limit), and drop arguments the tool doesn't take. Returns (args, dropped)."""
+    tool = next((t for t in TOOL_SCHEMAS if t["function"]["name"] == name), None)
+    if tool is None:
+        return args, []
+    known = set(tool["function"]["parameters"]["properties"])
+    aliases = {**ARG_ALIASES["*"], **ARG_ALIASES.get(name, {})}
+    out, dropped = {}, []
+    end = None
+    for key, value in args.items():
+        if key in known:
+            out[key] = value
+        elif name == "read_file" and key in END_ALIASES:
+            end = value
+        elif aliases.get(key) in known and aliases[key] not in args:
+            out[aliases[key]] = value
+        else:
+            dropped.append(key)
+    if end is not None and "limit" not in out:
+        try:
+            out["limit"] = max(1, int(end) - int(out.get("offset") or 1) + 1)
+        except (TypeError, ValueError):
+            dropped.append("end_line")
+    if name == "read_files" and isinstance(out.get("paths"), str):
+        out["paths"] = [out["paths"]]
+    if name == "bash" and isinstance(out.get("command"), list):
+        out["command"] = " && ".join(map(str, out["command"]))
+    for flag in ("replace_all", "literal"):
+        if isinstance(out.get(flag), str):
+            out[flag] = out[flag].strip().lower() in ("true", "1", "yes")
+    return out, dropped
 
 
 def schema(name, desc, props, required):
@@ -1195,6 +1424,11 @@ TOOL_SCHEMAS = [
            ["url"]),
 ]
 TOOL_NAMES = [t["function"]["name"] for t in TOOL_SCHEMAS]
+
+
+def is_tool(name):
+    """Whether a model's tool name is one localcode runs, counting common aliases (str_replace, grep, ...)."""
+    return isinstance(name, str) and TOOL_NAME_ALIASES.get(name, name) in TOOL_NAMES + HIDDEN_TOOLS
 DIRECT_TOOL_FORMAT = {"anyOf": [
     {
         "type": "object",
@@ -1497,6 +1731,54 @@ def loads_lenient(text):
             raise error from None
 
 
+def close_json(text):
+    """Close the strings, arrays and objects a truncated JSON text left open, or None if it isn't JSON-shaped.
+    Models sometimes stop a long tool call one or two brackets early."""
+    stack, in_string, escaped = [], False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack or stack.pop() != ch:
+                return None
+    if not stack and not in_string:
+        return text
+    return text + ('"' if in_string else "") + "".join(reversed(stack))
+
+
+TOOL_PARSE_ERROR = re.compile(r"error parsing tool call: raw='(?P<raw>.*)', err=(?P<err>[^\n]*)$", re.S)
+
+
+def recover_tool_call(error):
+    """Ollama rejects a tool call whose arguments aren't valid JSON. Rebuild the call from the raw arguments in
+    its error when closing what was left open makes them parse and exactly one tool takes them."""
+    m = TOOL_PARSE_ERROR.search(error)
+    if not m:
+        return []
+    raw = m.group("raw").strip()
+    fixed = close_json(raw)
+    if fixed is None:
+        return []
+    try:
+        obj = loads_lenient(fixed)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    if isinstance(obj.get("name"), str) and is_tool(obj["name"]) and isinstance(obj.get("arguments"), dict):
+        return [{"function": {"name": obj["name"], "arguments": obj["arguments"]}}]
+    return unnamed_tool_call(json.dumps(obj))
+
+
 def tool_arguments(name, args):
     """A tool call's arguments as a dict, or an error message for the model when they aren't valid JSON."""
     if not isinstance(args, str):
@@ -1516,7 +1798,7 @@ def parse_text_tool_calls(text):
     """
     calls = []
     for name, body in XML_CALL_RE.findall(text):
-        if name in TOOL_NAMES:
+        if is_tool(name):
             args = {k: (v if k in ("content", "old_string", "new_string", "command", "pattern", "path", "query", "include",
                                   "symbol")
                         else coerce(v))
@@ -1534,12 +1816,12 @@ def parse_text_tool_calls(text):
             i = text.find("{", i + 1)
             continue
         i = text.find("{", end)
-        if isinstance(obj, dict) and obj.get("name") in TOOL_NAMES:
+        if isinstance(obj, dict) and is_tool(obj.get("name")):
             # Arguments that aren't valid JSON are kept as text, so the model hears why the call failed.
             calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
     if not calls:
         obj = bare_json_object(text)  # a whole reply with a trailing comma doesn't decode above
-        if obj and obj.get("name") in TOOL_NAMES:
+        if obj and is_tool(obj.get("name")):
             calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
     return calls or unnamed_tool_call(text)
 
@@ -1576,7 +1858,8 @@ KEEP_REQUESTS = 2  # most recent completed requests kept intact when they fit
 KEEP_EXCHANGES = 2  # most recent tool exchanges of the active request, never shortened
 RECAP_BUDGET = 4000  # chars of recap for all compacted requests
 SHORTEN_FIRST = {"bash", "search", "diff", "glob", "list_dir", "web_fetch"}
-CHANGING_TOOLS = ("write_file", "edit_file", "apply_files")
+CHANGING_TOOLS = ("write_file", "edit_file", "apply_files", "apply_patch")
+CHANGED = ("Wrote ", "Edited ", "Applied ", "Patched ")  # how a successful change result starts
 EARLIER_CONTEXT = ("Earlier conversation context. localcode recapped these finished requests to save space; "
                    "the files may have changed since, so read them again before relying on details.\n")
 
@@ -1628,6 +1911,7 @@ def tool_exchanges(messages):
 
 
 def call_paths(name, args):
+    args, _ = normalize_args(name, args)
     if name == "read_files":
         paths = args.get("paths", [])
         return [paths] if isinstance(paths, str) else [p for p in paths if isinstance(p, str)]
@@ -1648,7 +1932,7 @@ def recap_request(segment):
     for _, results in tool_exchanges(segment):
         for index, name, args in results:
             content = segment[index].get("content", "")
-            if name in CHANGING_TOOLS and content.split(":\n", 1)[-1].startswith(("Wrote ", "Edited ", "Applied ")):
+            if name in CHANGING_TOOLS and content.split(":\n", 1)[-1].startswith(CHANGED):
                 changed += [p for p in call_paths(name, args) if p not in changed]
     line = f"- Request: {excerpt(asked, 300)}\n  Outcome: {outcome}"
     if changed:
@@ -1803,6 +2087,7 @@ class Agent:
         if constrain:
             payload["format"] = DIRECT_TOOL_FORMAT
         tool_calls = []
+        self.call_error = None
         buffered = []
         printer = StreamPrinter()
         stats = {}
@@ -1811,7 +2096,18 @@ class Agent:
         try:
             for chunk in ollama("/api/chat", payload, stream=True):
                 if "error" in chunk:
-                    raise RuntimeError(chunk["error"])
+                    if "error parsing tool call" not in str(chunk["error"]):
+                        raise RuntimeError(chunk["error"])
+                    # The model sent a tool call Ollama couldn't parse; repair it, or ask for it again.
+                    recovered = recover_tool_call(str(chunk["error"]))
+                    trace("bad_tool_call", error=str(chunk["error"]), recovered=bool(recovered))
+                    if recovered:
+                        print(dim("  └ repaired a tool call with unbalanced JSON"))
+                        tool_calls.extend(recovered)
+                    else:
+                        reason = TOOL_PARSE_ERROR.search(str(chunk["error"]))
+                        self.call_error = reason.group("err") if reason else str(chunk["error"])[-200:]
+                    break
                 msg = chunk.get("message", {})
                 if msg.get("thinking"):
                     thinking += msg["thinking"]
@@ -1943,6 +2239,7 @@ class Agent:
             self.request_context += ("\n\nThe user configured checks that localcode will run after your edits. "
                                      "Inspect the actual diff and check the original requirements before finishing.")
         nudged = False
+        bad_calls = 0
         repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
         retry_prompt = None
         after_read = False
@@ -1959,6 +2256,13 @@ class Agent:
                 print(yellow(str(error)))
                 trace("end", status="context_too_large")
                 return False
+            if not tool_calls and not content.strip() and self.call_error and bad_calls < 2:
+                bad_calls += 1
+                print(dim("  └ the model's tool call wasn't valid JSON; asking it to resend"))
+                retry_prompt = (f"Your last tool call could not be parsed: its arguments were not valid JSON "
+                                f"({self.call_error}). No tool ran. Send the call again as valid JSON. For a large "
+                                "change, prefer several edit_file calls with short old_string and new_string.")
+                continue
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
@@ -2005,7 +2309,7 @@ class Agent:
             edited_this_turn = False
             for index, call in enumerate(tool_calls):
                 fn = call.get("function", {})
-                name = fn.get("name", "")
+                name = TOOL_NAME_ALIASES.get(fn.get("name", ""), fn.get("name", ""))
                 args, error = tool_arguments(name, fn.get("arguments", {}))
                 preview = ", ".join(f"{k}={json.dumps(v)[:60]}" for k, v in args.items()
                                     if k not in ("content", "old_string", "new_string", "files")) \
@@ -2031,7 +2335,7 @@ class Agent:
                             self.add_tool_result(skipped.get("function", {}).get("name", ""),
                                                  "Interrupted: the user stopped this before it finished.", native)
                         raise
-                if name in CHANGING_TOOLS and result.startswith(("Wrote ", "Edited ", "Applied ")):
+                if name in CHANGING_TOOLS and result.startswith(CHANGED):
                     repeats.clear()
                     warned = False
                     self.edited = True
