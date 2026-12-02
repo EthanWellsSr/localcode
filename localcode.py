@@ -1775,7 +1775,7 @@ def find_instructions(root):
 def instructions_status(path):
     if path:
         return green(f"✓ {path.name} found and ingested")
-    return dim("No project instructions · add AGENTS.md to guide your agent")
+    return dim("No project instructions · /init writes an AGENTS.md that guides every session here")
 
 
 # ---------------------------------------------------------------- model client
@@ -2064,6 +2064,11 @@ class Agent:
         self.edited = False
         self.request_starts = []  # the user message that starts each request, for compaction
         self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
+
+    def reset_instructions(self):
+        """Rebuild the system prompt (after AGENTS.md changed) without clearing the conversation."""
+        prompt, self.instructions = system_prompt(self.tools.root)
+        self.messages[0] = {"role": "system", "content": prompt}
 
     def compact(self, messages, extra=0):
         """Shrink the request toward COMPACT_TO of the context window once it passes COMPACT_AT.
@@ -2483,6 +2488,7 @@ COMMANDS = {
     "/copy": "copy the last reply to the clipboard",
     "/export": "save this conversation as Markdown: /export [path]",
     "/clear": "start a fresh conversation",
+    "/init": "have the model look around and write AGENTS.md, which every later session here reads",
     "/handoff": "have the model write handoff.md for another session to pick up from: /handoff [path]",
     "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
@@ -2843,6 +2849,44 @@ def handoff(agent, path, run_agent):
         print(yellow(f"/handoff: the model didn't write {name}. Try again, or ask it to write the handoff directly."))
         return False
     print(green(f"✓ Wrote {name}.") + dim(" In a new session, ask the model to continue from it."))
+    return True
+
+
+INIT_PROMPT = """/init: write {path}, the instructions file localcode gives the model at the start of every session \
+in this project, so later sessions start out knowing the project. {existing}
+
+Look around first: list the top level, read the README and the build or package files (pyproject.toml, \
+package.json, Cargo.toml, go.mod, Makefile and the like), and look at a few central source files and tests. Find \
+the real commands; don't guess them. Then write {path} with write_file, in Markdown, with these sections:
+
+# <project name>
+One or two sentences on what the project is and does.
+## Commands
+How to install dependencies, run it, run the tests (and a single test), and lint or build, as exact commands.
+## Layout
+The main directories and files and what lives where, one line each.
+## Conventions
+Code style, patterns and rules the code follows that a newcomer would get wrong.
+
+Keep it under about 60 lines, and only include what you checked. When the file is written, reply with one sentence."""
+
+
+def init_instructions(agent, run_agent):
+    """/init: have the model explore the project and write AGENTS.md for future sessions."""
+    if agent.tools.plan:
+        print(yellow("/init needs to write a file, and plan mode is on. /plan to turn it off, then try again."))
+        return False
+    target = agent.instructions or agent.tools.root / "AGENTS.md"
+    before = target.read_bytes() if target.is_file() else None
+    existing = (f"{target.name} already exists: read it, keep what is still true, and improve it."
+                if before is not None else "")
+    run_agent(INIT_PROMPT.format(path=target.name, existing=existing), request="/init")
+    after = target.read_bytes() if target.is_file() else None
+    if after is None or after == before:
+        print(yellow(f"/init: the model didn't write {target.name}. Try again, or ask it to write the file directly."))
+        return False
+    agent.reset_instructions()
+    print(green(f"✓ Wrote {target.name}.") + dim(" localcode reads it at the start of every session here."))
     return True
 
 
@@ -4125,6 +4169,13 @@ def main():
                             handoff(agent, rest.strip(), screen.run_agent)
                         except KeyboardInterrupt:
                             print(yellow("\nInterrupted. /handoff stopped."))
+                        except RuntimeError as e:
+                            print(red(f"Model error: {e}"))
+                    elif cmd == "/init":
+                        try:
+                            init_instructions(agent, screen.run_agent)
+                        except KeyboardInterrupt:
+                            print(yellow("\nInterrupted. /init stopped."))
                         except RuntimeError as e:
                             print(red(f"Model error: {e}"))
                     elif cmd == "/repair":
