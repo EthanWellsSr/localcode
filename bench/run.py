@@ -152,15 +152,18 @@ def run_agent(harness, model, task, repo, run_dir, timeout, think, extra):
     return code, round(time.monotonic() - started, 1), trace
 
 
-def snapshot_harness(dest):
+def snapshot_harness(dest, source=ROOT):
+    """Copy localcode into the run, so editing it during a long benchmark doesn't change what's measured."""
     dest.mkdir(parents=True)
     for name in ("localcode.py", "localcode_ui.py", "localcode_os.py"):
-        shutil.copy2(ROOT / name, dest / name)
+        shutil.copy2(source / name, dest / name)
+    if (source / "VERSION.txt").exists():
+        return (source / "VERSION.txt").read_text().strip()
     try:
-        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=source, capture_output=True,
                                 text=True).stdout.strip()
         dirty = subprocess.run(["git", "status", "--porcelain", "--", "localcode.py", "localcode_ui.py",
-                                "localcode_os.py"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+                                "localcode_os.py"], cwd=source, capture_output=True, text=True).stdout.strip()
     except OSError:
         commit, dirty = "unknown", ""
     return commit + ("+dirty" if dirty else "")
@@ -176,6 +179,9 @@ def main():
     ap.add_argument("--label", default="", help="free-form tag stored with each result, e.g. the harness change")
     ap.add_argument("--out", type=Path, default=RESULTS)
     ap.add_argument("--runs-dir", type=Path, help="where to keep run directories (default: a temp dir)")
+    ap.add_argument("--harness", type=Path, default=ROOT,
+                    help="directory with the localcode to benchmark (default: this checkout); a VERSION.txt there "
+                         "names it in the results")
     ap.add_argument("--validate", action="store_true", help="check every grader against the reference solution")
     ap.add_argument("extra", nargs="*", help="extra localcode arguments, after --")
     args = ap.parse_args()
@@ -187,7 +193,7 @@ def main():
 
     runs = args.runs_dir or Path(tempfile.mkdtemp(prefix="localcode-bench-"))
     session = runs / time.strftime("%Y%m%d-%H%M%S")
-    harness_version = snapshot_harness(session / "harness")
+    harness_version = snapshot_harness(session / "harness", args.harness.resolve())
     args.out.parent.mkdir(parents=True, exist_ok=True)
     print(f"runs in {session} · harness {harness_version}")
     for model in args.model:
