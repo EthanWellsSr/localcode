@@ -57,7 +57,9 @@ localcode --version
 
 ## Tools the model gets
 
-`read_file`, `read_files` (several files in one call), `write_file`, `edit_file`, `list_dir`, `glob`, `search`, `diff`, `bash`, `web_fetch`.
+`read_file`, `read_files` (several files in one call), `write_file`, `edit_file`, `apply_files`, `list_dir`, `glob`, `search`, `diff`, `bash`, `web_fetch`.
+
+`read_file` also reads a function, class or method by name: `{"symbol": "Cart.total"}` finds it anywhere in the project, or in one file with `path`. This saves small models from paging through long files to find one definition. When a long file is cut short, the reply lists the file's other definitions with their line numbers.
 
 Use `search` to find text or regex matches in project files. Use `diff` to inspect Git status and tracked changes compared with `HEAD`; it lists untracked files for follow-up with `read_file`.
 
@@ -65,7 +67,7 @@ Use `search` to find text or regex matches in project files. Use `diff` to inspe
 
 Long files are returned in pages with the exact `offset` to read next. If the model repeats a read on an unchanged file, localcode returns the requested lines again so the model can use them directly. Asking for more lines, or reading again after a failed edit, returns the text.
 
-localcode includes a compact map of source paths, declarations, and local imports with each request. The model can read related source files together and propose a batch of whole-file edits. Existing files in a batch must still match a full read from the current request. localcode previews the batch before applying it through the usual approvals.
+localcode includes a compact map of source paths, declarations (with line numbers), and local imports with each request, ranked by the words and identifiers in your request. The map travels with the request rather than in the system prompt, so Ollama's prompt cache stays valid from one request to the next. The model can read related source files together and propose a batch of whole-file edits. Existing files in a batch must still match a full read from the current request. localcode previews the batch before applying it through the usual approvals.
 
 Use repeatable `--check` options to authorize specific project checks after edits. localcode runs those commands without a shell, gives the model one repair attempt on failure, and runs the checks again. In one-shot mode, a remaining verification failure exits with status 1.
 
@@ -86,6 +88,19 @@ Auto mode is on by default. It approves actions that are clearly safe and still 
 `/handoff` asks the model to write `handoff.md` for another session, or another model, to continue from: the goal, status, what's done, ordered next steps, decisions and gotchas, how to verify, and open questions. localcode gathers the session's requests, their outcomes, the files they changed and the Git state itself and gives them to the model, so they're included even after the history has been compacted. The model checks the current diff before writing, and the write goes through the usual approvals. When a project has a `handoff.md`, the welcome screen says so; ask the model to continue from it.
 
 Plan mode (`/plan`) is for when you want to hear the model's plan before anything changes. While it's on, the model can read files, search, fetch pages and run read-only commands, and it's told to reply with what it understood and what it would do. Writes, edits, installs, test runs, git changes and other commands are refused, whatever the approval mode. The status line shows when it's on; `/plan` again lets the model make changes. Smaller models don't always follow "confirm before you act" in a message, so use plan mode when it matters.
+
+### Help for small models
+
+Local models make mistakes that hosted ones rarely do. localcode catches the common ones instead of letting a task fail:
+
+- **Edits that almost match.** An `old_string` that differs only in indentation or trailing spaces, or that still carries the `12| ` line prefixes from a read, is matched when exactly one place fits. When nothing matches, the reply shows the closest lines in the file.
+- **Patches.** Models trained on unified diffs or `*** Begin Patch` blocks can send them, as an `apply_patch` call or as file content, and localcode applies them.
+- **Broken tool calls.** Truncated JSON, JavaScript template literals, unknown tool names (`str_replace`, `cat`, `grep`, …), aliased argument names (`file_path`, `start_line`, …) and calls with no arguments are repaired or answered with an example of the right call. Absolute paths with an invented prefix are mapped into the project.
+- **Destructive changes.** Writing a fragment over a whole file is refused once, with the definitions it would delete. An edit that deletes a definition other code still uses gets a warning, and so does a change that leaves a Python, JSON or JavaScript file unparseable.
+- **Loops.** Repeating the same call, flipping a file between two versions, or a reply that starts repeating itself is noticed and stopped. Replies are capped at `LOCALCODE_MAX_OUTPUT` tokens.
+- **Stopping early.** A model that describes its first step without taking it is asked to go ahead. One that changed source files without running anything is asked once to test its change before it finishes.
+- **The environment.** The system prompt names the project's likely test command and says when only `python3` exists.
+- **GPU fit.** The model picker marks which models fit in your GPU memory, and localcode warns when a model is running partly on the CPU, which is several times slower.
 
 ## Output
 
@@ -130,6 +145,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS, the system clipboard on Windows) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
 | `/clear` | Start a fresh conversation (re-reads `AGENTS.md`) |
+| `/init` | Have the model look around the project and write an `AGENTS.md` with its commands, layout and conventions |
 | `/handoff [path]` | Have the model write `handoff.md` (or `path`) so another session can pick up the work |
 | `/repair <command>` | Run a command; while it fails, the model fixes the project and localcode runs it again (up to 5 attempts) |
 | `/plan` | Toggle plan mode: the model can only read and search, and replies with a plan |
@@ -172,6 +188,8 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | `LOCALCODE_NUM_CTX` | `32768` |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_SHOW_THINKING` | off; `1` prints reasoning models' thinking in full |
+| `LOCALCODE_MAX_OUTPUT` | `12288` tokens per reply, thinking included |
+| `LOCALCODE_VERIFY_NUDGE` | on; `0` stops asking the model to test its changes before finishing |
 
 When a conversation nears the context window (about 75% of `LOCALCODE_NUM_CTX`, estimated from its size), localcode shrinks what it sends to the model, with no extra model calls: earlier finished requests become a short recap of what was asked, how it ended and which files changed, and then older shell, search and diff results in the current request are shortened. The current prompt, check failures, the latest read of each file and the two most recent tool steps are kept whole. A short notice says when this happens. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/copy` still see the whole conversation.
 
@@ -208,4 +226,14 @@ The default is `gpt-oss:20b` (`ollama pull gpt-oss:20b`). It's a mixture-of-expe
 
 No runtime dependencies are needed.
 
-There are no unit tests for now, per `AGENTS.md`. GitHub Actions runs Windows and installer smoke checks defined in `.github/workflows`.
+Run the unit tests with `python3 -m unittest discover -s tests -t .`. GitHub Actions runs them on Linux, macOS and Windows with Python 3.9 and 3.13, checks every benchmark task against its reference solution, and runs the installer smoke checks in `.github/workflows`.
+
+`bench/` measures how well models do real tasks with localcode: fixing a bug from a symptom, adding a feature across four files, a rename, answering a question about the code, a Node feature, and more. Each task has a starting repository and hidden tests that are copied in only after the agent finishes.
+
+```sh
+python3 bench/run.py --validate              # every grader fails on the start and passes with the solution
+python3 bench/run.py -m gpt-oss:20b -n 3     # every task three times
+python3 bench/report.py                      # pass rates, time and tool errors per model
+```
+
+Each run keeps the agent's repository, output and a JSONL trace of every model turn and tool call (`LOCALCODE_TRACE`), which is how most of the safeguards above were found.
