@@ -2678,6 +2678,22 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
+# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
+RECOMMENDED = [(14.5, DEFAULT_MODEL, 13), (0, "gemma4:12b-it-qat", 7)]
+
+
+def recommended_model():
+    """(model, download size in GB, why) for this machine's GPU memory."""
+    global _gpu
+    if _gpu is None:
+        _gpu = gpu_memory()
+    budget, description = _gpu
+    for need, model, size in RECOMMENDED:
+        if budget >= need:
+            return model, size, description
+    return RECOMMENDED[-1][1], RECOMMENDED[-1][2], description
+
+
 _gpu = None
 
 
@@ -2698,10 +2714,11 @@ def pick_model(current, chooser=pick):
         fits = fits_gpu(m["size"])
         return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU, slow")
 
+    best = recommended_model()[0]
     rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
             + ("  (current)" if m["name"] == current else "")
             + ("" if m["tools"] else "  · text fallback") + placement(m)
-            + ("  · recommended" if m["name"] == DEFAULT_MODEL else "") for m in models]
+            + ("  · recommended" if m["name"] == best else "") for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
              "Choose your Ollama model · type a name, size, or capability to filter")
@@ -4129,11 +4146,15 @@ def main():
             sys.exit(1)
         installed = list_models()
     if not installed:
-        if not ask_yes(f"No models are installed yet. Download {DEFAULT_MODEL} (about 13 GB) now?"):
-            sys.exit(red("No models installed.") + f" Download one with `ollama pull {DEFAULT_MODEL}`.")
-        if not pull_model(DEFAULT_MODEL):
+        suggested, size, machine = recommended_model()
+        if not ask_yes(f"No models are installed yet. For this machine ({machine}) localcode recommends {suggested} "
+                       f"(about {size} GB). Download it now?"):
+            sys.exit(red("No models installed.") + f" Download one with `ollama pull {suggested}`.")
+        if not pull_model(suggested):
             sys.exit(1)
         installed = list_models()
+        if not args.model and not os.environ.get("LOCALCODE_MODEL") and not load_state().get("model"):
+            save_state(model=suggested)
     # -m flag, then LOCALCODE_MODEL, then the model picked last time, then the built-in default
     model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model") or DEFAULT_MODEL
     if model not in installed:
