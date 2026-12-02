@@ -53,6 +53,8 @@ def prepare(task, dest):
     """Copy the task's starting repository to dest and commit it, so the agent's diff is visible."""
     source = FIXTURES / task["fixture"] if task.get("fixture") else task["dir"] / "repo"
     shutil.copytree(source, dest, ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
+    if task.get("fixture"):
+        overlay(task["dir"] / "repo", dest)  # task-specific files on top of the shared project
     git(dest, "init", "-q", "-b", "main")
     git(dest, "-c", "user.name=bench", "-c", "user.email=bench@localhost", "add", "-A")
     git(dest, "-c", "user.name=bench", "-c", "user.email=bench@localhost", "commit", "-q", "-m", "start")

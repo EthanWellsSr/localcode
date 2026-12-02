@@ -1,0 +1,6 @@
+{
+  "fixture": "shopkit",
+  "kind": "feature",
+  "prompt": "Add backorders to shopkit. 1) Products get an allow_backorder flag, False by default. 2) Ordering more units than are in stock succeeds for a product that allows backorders, and its stock goes negative; products that don't allow backorders still raise OutOfStock as now. Cancelling an order restores stock as before. 3) The GET /products/<sku> response gains a \"backorder\" field: true when the product allows backorders and its stock is 0 or less, false otherwise; in_stock keeps its current meaning. 4) Add backorders(products) to shopkit/services/reports.py: it takes the product repository and returns a list of (sku, units short) tuples for products with negative stock, sorted by sku, where units short is a positive int. Keep the existing tests passing.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_backorder", "tests.test_catalog", "tests.test_api", "tests.test_pricing"]
+}

@@ -1,0 +1,7 @@
+{
+  "store_name": "Mugs & Tees",
+  "currency": "EUR",
+  "tax_rate": "0.2",
+  "low_stock_threshold": "3",
+  "page_size": "2"
+}
