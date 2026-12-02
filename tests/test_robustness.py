@@ -185,3 +185,14 @@ class PathTest(unittest.TestCase):
             self.assertTrue(tools.call("read_file", {"path": "/nope/missing.py"}).startswith("Error"))
             self.assertEqual(tools.resolve("/Users/dev/ws/pkg/new.py"), (root / "pkg" / "new.py").resolve())
             self.assertEqual(tools.resolve("/nope/new.py"), Path("/nope/new.py").resolve())
+
+
+class OllamaErrorTest(unittest.TestCase):
+    def test_out_of_memory_gets_a_hint(self):
+        import io
+        import urllib.error
+        body = b'{"error":"mlx runner failed: panic: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)"}'
+        error = urllib.error.HTTPError("http://x/api/chat", 500, "Internal Server Error", {}, io.BytesIO(body))
+        message = localcode.ollama_error(error)
+        self.assertTrue(message.startswith("Ollama: mlx runner failed"))
+        self.assertIn("LOCALCODE_NUM_CTX", message)

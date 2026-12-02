@@ -1949,10 +1949,25 @@ def instructions_status(path):
 def ollama(path, payload=None, stream=False):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(OLLAMA_HOST + path, data=data, headers={"Content-Type": "application/json"})
-    resp = urllib.request.urlopen(req, timeout=600)
+    try:
+        resp = urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(ollama_error(error)) from None
     if not stream:
         return json.loads(resp.read())
     return stream_lines(resp)
+
+
+def ollama_error(error):
+    """Ollama's own message for a failed request, with a hint when the model doesn't fit in memory."""
+    try:
+        message = json.loads(error.read()).get("error") or str(error)
+    except (ValueError, OSError, AttributeError):
+        message = str(error)
+    if re.search(r"out ?of ?memory|insufficient memory|OutOfMemory|requires more system memory", message, re.I):
+        message = (f"{message}\nThe model doesn't fit in this machine's memory at a {NUM_CTX}-token context. Pick a "
+                   f"smaller model (/model), or try a smaller context with LOCALCODE_NUM_CTX={NUM_CTX // 2}.")
+    return f"Ollama: {message}"
 
 
 def stream_lines(resp):
@@ -4434,8 +4449,12 @@ def main():
         agent.think = saved_thinking(model, options)
 
     if args.prompt:
-        if agent.run(" ".join(args.prompt)) is False:
-            sys.exit(1)
+        try:
+            if agent.run(" ".join(args.prompt)) is False:
+                sys.exit(1)
+        except (urllib.error.URLError, RuntimeError) as error:
+            trace("end", status="model_error", error=str(error)[:300])
+            sys.exit(red(f"Model error: {error}"))
         return
 
     screen = Screen(agent, plain=args.plain)
