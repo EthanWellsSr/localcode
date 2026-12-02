@@ -154,7 +154,7 @@ except OSError as error:
 # ---------------------------------------------------------------- one-shot and plain REPL sessions
 
 env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
-env.update(OLLAMA_HOST=HOST, XDG_CONFIG_HOME=tempfile.mkdtemp())  # the default cp1252 streams must not break
+env.update(OLLAMA_HOST=HOST, XDG_CONFIG_HOME=tempfile.mkdtemp(), LOCALCODE_MODEL="gpt-oss:20b")  # the default cp1252 streams must not break
 SCRIPT[:] = [call("bash", {"command": "echo made > from-bash.txt"}), {"content": "Made it ✓"}]
 one = subprocess.run([sys.executable, str(REPO / "localcode.py"), "--no-auto", "make a file"], cwd=work, env=env,
                      input="y\n", capture_output=True, encoding="utf-8", errors="replace", timeout=120)

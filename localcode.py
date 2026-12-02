@@ -726,7 +726,7 @@ class Tools:
 
     def resolve(self, path):
         p = Path(os.path.expanduser(path or "."))
-        if not p.is_absolute():
+        if not p.is_absolute() and not p.root:  # /Users/x has a root but no drive on Windows: not relative either
             return (self.root / p).resolve()
         p = p.resolve()
         if p.exists() or self.root in p.parents or p == self.root:
