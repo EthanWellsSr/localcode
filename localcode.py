@@ -700,7 +700,7 @@ class Tools:
 
     def rel(self, p):
         try:
-            return str(p.relative_to(self.root))
+            return p.relative_to(self.root).as_posix()  # forward slashes for the model, on Windows too
         except ValueError:
             return str(p)
 
