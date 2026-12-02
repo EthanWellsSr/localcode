@@ -1002,11 +1002,22 @@ class Tools:
         self.repair_reads[path] = fingerprint
         return hint + f"\n\nCurrent full file {self.rel(path)}:\n{text}"
 
+    def show_whole(self, path, source):
+        """The file's text for the model, counted as a full read so a rewrite based on it is accepted."""
+        if not self.in_project(path) or len(source) > READ_BUDGET // 2:
+            return None
+        try:
+            text = source.decode()
+        except UnicodeDecodeError:
+            return None
+        self.full_reads[path] = sha256(source).digest()
+        return text
+
     def apply_files(self, files):
         """Preview and apply a set of whole-file edits against the source the model saw."""
         if not isinstance(files, list) or not 1 <= len(files) <= 12:
             return "Error: provide 1–12 files in one batch."
-        changes = {}
+        changes, unread = {}, []
         for item in files:
             if (not isinstance(item, dict) or set(item) != {"path", "content"}
                     or not all(isinstance(value, str) for value in item.values())):
@@ -1025,12 +1036,18 @@ class Tools:
                             "Send the complete new file content, or use edit_file.")
                 changes[path] = (old, keep_line_endings(patched, old).encode())
                 continue
-            if old is not None:
-                fingerprint = sha256(old).digest()
-                if self.full_reads.get(path) != fingerprint:
-                    return (f"Error: no current full read of {self.rel(path)}. No files changed."
-                            + self.replacement_hint(path, old))
+            if old is not None and self.full_reads.get(path) != sha256(old).digest():
+                unread.append((path, old))
             changes[path] = (old, keep_line_endings(item["content"], old).encode())
+        if unread:
+            # Whole-file content is only safe against a version the model has seen; show every file it hasn't.
+            names = ", ".join(self.rel(path) for path, _ in unread)
+            shown = "".join(f"\n\nCurrent full file {self.rel(path)}:\n{text}" if text is not None
+                            else f"\n\n{self.rel(path)} is too large to show here; read it with read_file."
+                            for path, text in ((path, self.show_whole(path, old)) for path, old in unread))
+            return (f"Error: no files changed. You haven't read the whole of {names} since the last change, and "
+                    "replacing a whole file you haven't seen loses code. For small changes use edit_file. "
+                    "Otherwise send the batch again, with content based on the current files." + shown)
         changes = {path: pair for path, pair in changes.items() if pair[0] != pair[1]}
         if not changes:
             return "No changes: the batch matches the current files."
@@ -1145,9 +1162,13 @@ class Tools:
             if self.in_project(p) and old_string.startswith(" ") and len(old_string) <= 1000:
                 without_separator = re.sub(r"(?m)^ ", "", old_string)
                 if without_separator and text.count(without_separator) == 1:
-                    return ("Error: old_string not found. It matches once after removing the leading separator "
-                            "space from each line. Retry with this exact old_string and align new_string to it.\n"
-                            + json.dumps(without_separator, ensure_ascii=False))
+                    # The space after a read's `12|` prefix came along with the copied text; drop it from both.
+                    fixed_new = re.sub(r"(?m)^ ", "", new_string)
+                    new = text.replace(without_separator, fixed_new, 1)
+                    line = text[:text.index(without_separator)].count("\n") + 1
+                    return self._write_edit(p, text, new, windows, operation,
+                                            f"Edited {self.rel(p)} on line {line} (old_string matched after removing "
+                                            f"one leading space from each line). {next_step}")
             self.edit_misses[p] = self.edit_misses.get(p, 0) + 1
             near = closest_lines(text, old_string) if self.edit_misses[p] == 1 else None
             if near:

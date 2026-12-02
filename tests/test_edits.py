@@ -140,3 +140,31 @@ class RemovalWarningTest(unittest.TestCase):
             result = tools.call("edit_file", {"path": "handlers.py", "old_string": "    return 2",
                                               "new_string": "    return 22"})
             self.assertNotIn("Warning", result)
+
+
+class BatchAndSeparatorTest(unittest.TestCase):
+    def setUp(self):
+        self.real, localcode.print_diff = localcode.print_diff, lambda *a, **k: None
+        self.addCleanup(setattr, localcode, "print_diff", self.real)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.tools = Tools(self.root, auto_approve=True)
+
+    def test_unread_files_are_all_shown_in_one_error_then_accepted(self):
+        (self.root / "a.py").write_text("A = 1\n")
+        (self.root / "b.py").write_text("B = 2\n")
+        batch = {"files": [{"path": "a.py", "content": "A = 10\n"}, {"path": "b.py", "content": "B = 20\n"}]}
+        result = self.tools.call("apply_files", batch)
+        self.assertIn("Current full file a.py:\nA = 1", result)
+        self.assertIn("Current full file b.py:\nB = 2", result)
+        self.assertEqual((self.root / "a.py").read_text(), "A = 1\n")
+        self.tools.call("apply_files", batch)
+        self.assertEqual((self.root / "b.py").read_text(), "B = 20\n")
+
+    def test_copied_separator_space_on_a_partial_line_is_dropped(self):
+        (self.root / "h.py").write_text('def f(p):\n    return {"a": 1,\n            "b": p.ok(), "c": 3}\n')
+        result = self.tools.call("edit_file", {"path": "h.py", "old_string": '             "b": p.ok()',
+                                               "new_string": '             "b": p.ok(), "d": p.d'})
+        self.assertIn("Edited", result)
+        self.assertIn('            "b": p.ok(), "d": p.d, "c": 3}', (self.root / "h.py").read_text())
