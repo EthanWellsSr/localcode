@@ -218,7 +218,7 @@ def main():
                 record = {"date": time.strftime("%Y-%m-%d %H:%M"), "model": model, "task": task["name"],
                           "kind": task.get("kind", ""), "passed": passed, "exit": code, "secs": secs,
                           "think": args.think, "harness": harness_version, "label": args.label,
-                          "diff": diff[-1] if diff else "", "run_dir": str(run_dir),
+                          "diff": diff[-1] if diff else "", "run_dir": str(run_dir.relative_to(runs)),
                           **{k: v for k, v in stats.items() if k != "answer"}}
                 with open(args.out, "a", encoding="utf-8") as out:
                     out.write(json.dumps(record) + "\n")

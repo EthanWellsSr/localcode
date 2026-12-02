@@ -220,7 +220,7 @@ localcode -m <model> --direct-tools
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 
-The default is `gpt-oss:20b` (`ollama pull gpt-oss:20b`). It's a mixture-of-experts model that uses about 3.6B parameters per token, so on a 24 GB M-series MacBook Air it runs fully on the GPU at a 32k context (12 GB) and generates at about 18 tok/s, roughly twice as fast as the dense `qwen2.5-coder:14b`. `qwen3-coder:30b` doesn't fully fit on the GPU on that machine and runs slowly.
+The default is `gemma4:26b-a4b-it-qat` (`ollama pull gemma4:26b-a4b-it-qat`, about 15 GB). On a 24 GB M2 MacBook Air it passed every benchmark task twice (22/22), against 19/22 for `gpt-oss:20b`, the previous default. It's a mixture-of-experts model with about 4B parameters active per token, so it generates about 25 tok/s even though 40% of it runs on the CPU there. `gpt-oss:20b` finishes tasks faster and is a good second choice. With less than about 14 GB of GPU memory, localcode recommends `gemma4:12b-it-qat`. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
 
 ## Development
 
@@ -232,7 +232,7 @@ Run the unit tests with `python3 -m unittest discover -s tests -t .`. GitHub Act
 
 ```sh
 python3 bench/run.py --validate              # every grader fails on the start and passes with the solution
-python3 bench/run.py -m gpt-oss:20b -n 3     # every task three times
+python3 bench/run.py -m gemma4:26b-a4b-it-qat -n 3   # every task three times
 python3 bench/report.py                      # pass rates, time and tool errors per model
 ```
 
