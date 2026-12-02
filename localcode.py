@@ -599,6 +599,11 @@ REPEAT_NOTE = ("Not run: you already made this exact call {count} times with no 
                "result would be the same. Use what you have, try a different approach, or give your final answer "
                "and say what is blocking you.")
 REPEAT_STOP = "Not run: localcode stopped the task because the same tool calls kept repeating."
+VERIFY_NUDGE = os.environ.get("LOCALCODE_VERIFY_NUDGE", "1") != "0"
+VERIFY_PROMPT = ("Before you finish: you changed files but haven't run anything since your last change. Run the "
+                 "project's tests, or a quick command that exercises the change (for example python3 -m unittest, "
+                 "npm test, or the script itself), and fix any failure. If there is nothing sensible to run, reply "
+                 "with your final answer again.")
 
 
 def is_safe_command(command, root, request="", read_only=False):
@@ -1996,6 +2001,9 @@ def call_paths(name, args):
         return [paths] if isinstance(paths, str) else [p for p in paths if isinstance(p, str)]
     if name == "apply_files":
         return [f.get("path") for f in args.get("files", []) if isinstance(f, dict) and isinstance(f.get("path"), str)]
+    if name == "apply_patch":
+        text = next((args[k] for k in ("patch", "input", "diff") if isinstance(args.get(k), str)), "")
+        return [path for _, path, _ in parse_patch(text, args.get("path"))]
     return [args["path"]] if isinstance(args.get("path"), str) else []
 
 
@@ -2320,6 +2328,7 @@ class Agent:
                                      "Inspect the actual diff and check the original requirements before finishing.")
         nudged = False
         bad_calls = 0
+        ran_since_edit, verify_nudged, edited_source = False, False, False
         repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
         retry_prompt = None
         after_read = False
@@ -2361,6 +2370,14 @@ class Agent:
                 self.messages.append({"role": "user", "content": (
                     "Your last message was only JSON, with no tool name, so no tool ran. To use a tool, call it "
                     f"by name ({', '.join(TOOL_NAMES)}). Otherwise, reply to me in plain text.")})
+                continue
+            if (not tool_calls and edited_source and not ran_since_edit and not verify_nudged and not self.checks
+                    and not self.tools.plan and VERIFY_NUDGE):
+                verify_nudged = True
+                print(dim("  └ asking the model to check its changes before finishing"))
+                self.messages.append({"role": "assistant", "content": content})
+                self.messages.append({"role": "user", "content": VERIFY_PROMPT})
+                trace("verify_nudge")
                 continue
             if not tool_calls:
                 if verify:
@@ -2415,7 +2432,12 @@ class Agent:
                             self.add_tool_result(skipped.get("function", {}).get("name", ""),
                                                  "Interrupted: the user stopped this before it finished.", native)
                         raise
+                if name == "bash" and result.startswith("exit code"):
+                    ran_since_edit = True
                 if name in CHANGING_TOOLS and result.startswith(CHANGED):
+                    if isinstance(args, dict) and any(Path(path).suffix in SOURCE_SUFFIXES
+                                                      for path in call_paths(name, args)):
+                        ran_since_edit, edited_source = False, True
                     repeats.clear()
                     warned = False
                     self.edited = True
@@ -3361,6 +3383,9 @@ class Screen:
         return "  " + dim(" · ").join(parts)
 
     def hint_text(self):
+        if self.reading and getattr(self, "buf", None) and self.buf[0] == "!":
+            return "  " + yellow("! shell mode") + dim(f" · Enter runs this in {abbreviate(short_path(self.agent.tools.root), 30)}"
+                                                        " and shares the output with the model · delete the ! to leave")
         if self.offset:
             return "  " + cyan(f"↑ scrolled back {self.offset} lines") + dim(" · scroll down or PgDn to return")
         if self.agent.tools.plan:
@@ -3473,6 +3498,7 @@ class Screen:
             below = None
         self.draw_frame(save=False, below=below)
         rows, cursor_line = self.composer_rows()
+        shell = self.text().startswith("!")
         first_line = max(0, cursor_line - self.input_rows + 1)
         row = self.bottom + 2
         out = ""
@@ -3480,11 +3506,13 @@ class Screen:
             number = first_line + i
             start, end = rows[number] if number < len(rows) else (0, 0)
             line = cyan("❯ " if number == 0 else "· ") + self.text()[start:end]
+            if number == 0 and shell:  # ! mode: the ! takes the prompt's place, in the shell color
+                line = yellow(bold("! ")) + self.text()[start + 1:end]
             if not self.text():
                 line = cyan("❯ ") + dim(PLACEHOLDER)
             out += f"\033[{row + i};1H\033[2K" + self.fit(line)
         start, _ = rows[cursor_line]
-        cursor = min(self.w, 3 + visible_len(self.text()[start:self.pos]))
+        cursor = min(self.w, 3 + visible_len(self.text()[start:self.pos]) - (shell and start == 0 and self.pos > 0))
         self._w(out + f"\033[{row + cursor_line - first_line};{cursor}H")
         return items
 
@@ -3565,7 +3593,11 @@ class Screen:
             if self.gap:
                 print()
             lines = result.strip().split("\n")
-            print(cyan("❯ ") + bold(lines[0]))
+            if lines[0].startswith("!"):
+                print(yellow(bold("! ")) + bold(lines[0][1:].strip()))
+                lines[0] = ""
+            else:
+                print(cyan("❯ ") + bold(lines[0]))
             for extra in lines[1:]:
                 print("  " + bold(extra))
             self.gap = True
