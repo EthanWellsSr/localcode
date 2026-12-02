@@ -99,3 +99,15 @@ class SyntaxErrorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EditMissTest(unittest.TestCase):
+    def test_first_miss_shows_closest_lines_then_full_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a.py").write_text(SOURCE)
+            tools = Tools(tmp, auto_approve=True)
+            first = tools.edit_file("a.py", "        y = 1\n        return y", "        return 3")
+            self.assertIn("The closest text is lines 1-6", first)
+            self.assertIn("    3|         x = 1", first)
+            second = tools.edit_file("a.py", "        y = 1\n        return y", "        return 3")
+            self.assertIn("Current full file a.py", second)

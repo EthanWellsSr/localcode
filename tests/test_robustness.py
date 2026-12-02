@@ -125,3 +125,43 @@ class AliasTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HANDLERS = "\n\n".join(f"def handler_{i}(request):\n    value = {i}\n    return value * 2\n" for i in range(8))
+
+
+class RewriteGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "handlers.py").write_text(HANDLERS)
+        self.tools = Tools(self.root, auto_approve=True)
+        self._print_diff = localcode.print_diff
+        localcode.print_diff = lambda *a, **k: None
+
+    def tearDown(self):
+        localcode.print_diff = self._print_diff
+        self.tmp.cleanup()
+
+    def test_fragment_over_file_is_refused_once(self):
+        fragment = "def receipt(request):\n    return 1\n"
+        self.tools.read_file("handlers.py", limit=200)
+        result = self.tools.apply_files([{"path": "handlers.py", "content": fragment}])
+        self.assertTrue(result.startswith("Error: not written"), result)
+        self.assertIn("handler_0", result)
+        self.assertEqual((self.root / "handlers.py").read_text(), HANDLERS)
+        # Sent again on purpose, it applies.
+        self.assertTrue(self.tools.write_file("handlers.py", fragment).startswith("Wrote"))
+
+    def test_full_rewrite_is_allowed(self):
+        result = self.tools.write_file("handlers.py", HANDLERS + "\n\ndef extra():\n    return 0\n")
+        self.assertTrue(result.startswith("Wrote"), result)
+
+
+class SearchTest(unittest.TestCase):
+    def test_invalid_regex_searches_literally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a.py").write_text("x = paginate(items)\n")
+            result = Tools(tmp).search("paginate(")
+        self.assertIn("literal text", result)
+        self.assertIn("a.py:1:", result)

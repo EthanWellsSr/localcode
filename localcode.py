@@ -466,6 +466,50 @@ def apply_hunks(text, hunks):
     return text, None
 
 
+def lost_definitions(path, old, new):
+    """The top-level definitions a whole-file rewrite would delete, when it looks like a fragment written over a
+    file (most definitions gone and the file much shorter); else []."""
+    if path.suffix not in SOURCE_SUFFIXES:
+        return []
+
+    def top(text):
+        symbols = (python_symbols(text) if path.suffix == ".py" else None) or regex_symbols(text)
+        return [name for name, *_ in symbols if "." not in name]
+
+    old_names, new_names = top(old), set(top(new))
+    lost = [name for name in old_names if name not in new_names]
+    old_lines = sum(1 for line in old.splitlines() if line.strip())
+    new_lines = sum(1 for line in new.splitlines() if line.strip())
+    if old_lines >= 15 and new_lines < 0.6 * old_lines and len(lost) >= max(2, len(old_names) // 2):
+        return lost
+    return []
+
+
+def closest_lines(text, old, context=2):
+    """The 1-based line range of text most like old (plus a little context), or None if nothing is close."""
+    from difflib import SequenceMatcher
+    lines = text.split("\n")
+    wanted = [line.strip() for line in old.strip("\n").split("\n")]
+    if not any(wanted) or len(lines) > 5000:
+        return None
+    target = "\n".join(wanted)
+    stripped = [line.strip() for line in lines]
+    best, where = 0.0, None
+    size = len(wanted)
+    first = wanted[0]
+    for i in range(0, max(1, len(lines) - size + 1)):
+        window = stripped[i:i + size]
+        matcher = SequenceMatcher(None, "\n".join(window), target, autojunk=False)
+        if matcher.real_quick_ratio() <= best or matcher.quick_ratio() <= best:
+            continue
+        ratio = matcher.ratio() + (0.05 if window and window[0] == first else 0)
+        if ratio > best:
+            best, where = ratio, i
+    if where is None or best < 0.5:
+        return None
+    return max(1, where + 1 - context), min(len(lines), where + size + context)
+
+
 def syntax_error(path, text):
     """Why a Python, JSON or JavaScript file doesn't parse, or None. Other files aren't checked."""
     suffix = path.suffix.lower()
@@ -640,6 +684,8 @@ class Tools:
         self.full_reads = {}  # path -> fingerprint of the full file returned in this request
         self.repair_reads = {}  # path -> fingerprint already included in an edit error
         self.applied_edits = {}  # path -> (operation, fingerprint of the resulting text) for the current request
+        self.rewrite_warned = set()  # (path, content fingerprint) of rewrites refused once; sent again, they apply
+        self.edit_misses = {}  # path -> edit_file calls whose old_string wasn't found, in this request
         self.request = ""  # the user's latest message; /auto pushes only when it asks to
         self.plan = False  # /plan: only tools that look are allowed
 
@@ -752,6 +798,8 @@ class Tools:
         self.full_reads.clear()
         self.repair_reads.clear()
         self.applied_edits.clear()
+        self.rewrite_warned.clear()
+        self.edit_misses.clear()
 
     def read_file(self, path=None, offset=1, limit=None, budget=READ_BUDGET, symbol=None):
         if symbol:
@@ -868,6 +916,19 @@ class Tools:
             used += len(part)
         return "\n\n".join(parts)
 
+    def rewrite_refusal(self, path, old, new):
+        """Refuse, once, a whole-file write that would delete most of an existing file's definitions."""
+        lost = lost_definitions(path, old, new)
+        key = (path, sha256(new.encode()).digest())
+        if not lost or key in self.rewrite_warned:
+            return None
+        self.rewrite_warned.add(key)
+        old_count, new_count = len(old.splitlines()), len(new.splitlines())
+        return (f"Error: not written. This would replace all of {self.rel(path)} ({old_count} lines) with "
+                f"{new_count} lines and delete {', '.join(lost[:8])}{' and more' if len(lost) > 8 else ''}. "
+                "To add or change part of a file, use edit_file with old_string and new_string. To really replace "
+                "the whole file, send the same complete content again.")
+
     def replacement_hint(self, path, source):
         if not self.in_project(path) or len(source) > READ_BUDGET // 2:
             return " Read the relevant lines and retry with exact text."
@@ -916,6 +977,11 @@ class Tools:
         changes = {path: pair for path, pair in changes.items() if pair[0] != pair[1]}
         if not changes:
             return "No changes: the batch matches the current files."
+        for path, (old, new) in changes.items():
+            refusal = old is not None and self.rewrite_refusal(path, old.decode(errors="replace"),
+                                                               new.decode(errors="replace"))
+            if refusal:
+                return refusal + " No files changed."
         paths = ", ".join(self.rel(path) for path in changes)
         for path, (old, new) in changes.items():
             print_diff((old or b"").decode(errors="replace"), new.decode(), self.rel(path))
@@ -971,6 +1037,9 @@ class Tools:
         if data is not None and looks_like_patch(content):
             return self.apply_patch(content, path)  # writing the diff itself would destroy the file
         content = keep_line_endings(content, data)
+        refusal = data is not None and self.rewrite_refusal(p, data.decode(errors="replace"), content)
+        if refusal:
+            return refusal
         print_diff((data or b"").decode(errors="replace"), content, self.rel(p))
         if not self.confirm("write_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the write."
@@ -1022,6 +1091,15 @@ class Tools:
                     return ("Error: old_string not found. It matches once after removing the leading separator "
                             "space from each line. Retry with this exact old_string and align new_string to it.\n"
                             + json.dumps(without_separator, ensure_ascii=False))
+            self.edit_misses[p] = self.edit_misses.get(p, 0) + 1
+            near = closest_lines(text, old_string) if self.edit_misses[p] == 1 else None
+            if near:
+                start, end = near
+                lines = text.split("\n")
+                shown = "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(start, end + 1))
+                return (f"Error: old_string not found in {self.rel(p)}. The closest text is lines {start}-{end}:\n"
+                        f"{shown}\nRetry edit_file with old_string copied exactly from these lines, without the "
+                        "line numbers and the `| ` separator. No changes made.")
             return "Error: old_string not found." + self.replacement_hint(p, data)
         if count > 1 and not replace_all:
             return (f"Error: old_string appears {count} times. Include more surrounding lines to make it unique, "
@@ -1121,10 +1199,11 @@ class Tools:
         return "\n".join(hits[:200]) + (f"\n... {len(hits)} matches total" if len(hits) > 200 else "") if hits else "No matches"
 
     def search(self, query, path=".", include=None, context=0, limit=20, literal=False):
+        note = ""
         try:
             rx = re.compile(re.escape(query) if literal else query)
-        except re.error as e:
-            return f"Error: bad regex: {e}. For literal text, use literal=true."
+        except re.error:
+            rx, note = re.compile(re.escape(query)), "(Not a valid regular expression, so searched for the literal text.)\n"
         context = max(0, min(5, int(context)))
         limit = max(1, min(150, int(limit)))
         base = self.resolve(path)
@@ -1151,12 +1230,12 @@ class Tools:
                                      for i, text in enumerate(window, first) if text)
                             match += "\n" + "\n".join(lines)
                         if len(out) >= limit or used + len(match) + 1 > SEARCH_BUDGET:
-                            return "\n".join(out) + "\n... (truncated; narrow the query, path, or file filter)"
+                            return note + "\n".join(out) + "\n... (truncated; narrow the query, path, or file filter)"
                         out.append(match)
                         used += len(match) + 1
             except (UnicodeDecodeError, OSError):
                 continue
-        return "\n".join(out) or "No matches"
+        return note + ("\n".join(out) or "No matches")
 
     def diff(self, path="."):
         target = self.resolve(path)
@@ -2231,6 +2310,7 @@ class Agent:
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
         self.tools.applied_edits.clear()
+        self.tools.edit_misses.clear()
         source_map = repo_map(self.tools, user_input)
         self.request_context = ("\n\nRepository map (source files with their definitions and line numbers, most "
                                 "relevant first). Read a definition with read_file symbol=\"name\", or the files "
