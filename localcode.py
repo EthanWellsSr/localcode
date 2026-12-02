@@ -719,12 +719,25 @@ class Tools:
         self.applied_edits = {}  # path -> (operation, fingerprint of the resulting text) for the current request
         self.rewrite_warned = set()  # (path, content fingerprint) of rewrites refused once; sent again, they apply
         self.edit_misses = {}  # path -> edit_file calls whose old_string wasn't found, in this request
+        self.remapped = []  # (path the model gave, project path used instead) during the current call
         self.request = ""  # the user's latest message; /auto pushes only when it asks to
         self.plan = False  # /plan: only tools that look are allowed
 
     def resolve(self, path):
         p = Path(os.path.expanduser(path or "."))
-        return (p if p.is_absolute() else self.root / p).resolve()
+        if not p.is_absolute():
+            return (self.root / p).resolve()
+        p = p.resolve()
+        if p.exists() or self.root in p.parents or p == self.root:
+            return p
+        # Small models invent an absolute prefix (/Users/dev/workspace/pkg/mod.py) for a project-relative path;
+        # use the longest tail of it that names something in the project.
+        for i in range(1, len(p.parts)):
+            candidate = self.root.joinpath(*p.parts[i:])
+            if candidate.exists():
+                self.remapped.append((str(path), self.rel(candidate.resolve())))
+                return candidate.resolve()
+        return p
 
     def rel(self, p):
         try:
@@ -908,6 +921,10 @@ class Tools:
             paths = ", ".join(skipped)
             parts.append(f"Not read (output limit reached): {paths[:160]}. Read them in another call.")
         return "\n\n".join(parts)
+
+    def example_file(self):
+        files = self.source_files(limit=50)
+        return self.rel(files[0]) if files else "README.md"
 
     def source_files(self, base=None, limit=4000):
         """Project source files, skipping ignored and hidden directories."""
@@ -1405,17 +1422,29 @@ class Tools:
         if self.plan and not (name in READ_ONLY_TOOLS or (
                 name == "bash" and is_safe_command(str(args.get("command", "")), self.root, read_only=True))):
             return PLAN_REFUSAL
+        if not args and name in EMPTY_CALL_EXAMPLES:
+            return (f"Error: {name} was called with no arguments, so it did nothing. Call it again with them, "
+                    f"for example: {name}({EMPTY_CALL_EXAMPLES[name].format(file=self.example_file())})")
         note = f"\n(Ignored unknown arguments: {', '.join(ignored)}.)" if ignored else ""
+        self.remapped = []
         try:
-            if name == "bash":
-                return self.bash(**args, model=model) + note
-            return fn(**args) + note
+            result = self.bash(**args, model=model) if name == "bash" else fn(**args)
+            remapped = "".join(f"\n(Note: {given} doesn't exist; used {used} in the project. Use paths relative "
+                               "to the project root.)" for given, used in dict(self.remapped).items())
+            return result + note + remapped
         except TypeError as e:
             return f"Error: bad arguments for {name}: {e}"
         except Exception as e:
             return f"Error: {type(e).__name__}: {e}"
 
 
+EMPTY_CALL_EXAMPLES = {  # tools that need arguments, with an example call shown when a model sends none
+    "read_file": '{{"path": "{file}"}}', "read_files": '{{"paths": ["{file}"]}}',
+    "edit_file": '{{"path": "{file}", "old_string": "exact text to replace", "new_string": "replacement"}}',
+    "write_file": '{{"path": "{file}", "content": "the whole new file"}}',
+    "search": '{{"query": "def main"}}', "glob": '{{"pattern": "**/*.py"}}', "bash": '{{"command": "ls"}}',
+    "apply_files": '{{"files": [{{"path": "{file}", "content": "the whole new file"}}]}}',
+}
 HIDDEN_TOOLS = ["apply_patch"]  # callable, but not offered in the tool list
 TOOL_NAME_ALIASES = {
     "read": "read_file", "cat": "read_file", "open_file": "read_file", "view_file": "read_file", "view": "read_file",
@@ -1995,6 +2024,21 @@ def parse_text_tool_calls(text):
     return calls or unnamed_tool_call(text)
 
 
+ANNOUNCE_PROMPT = ("You said what you're going to do but didn't call a tool, so nothing happened. Go ahead: "
+                   "make the tool call now. If that message was already your complete answer, repeat it.")
+ANNOUNCEMENT = re.compile(r"\b(I will|I'll|I am going to|I'm going to|Let me(?! know)|Let's|I need to|First,? I)\b[^.?!]*[.:]?\s*$",
+                          re.IGNORECASE)
+
+
+def announces_action(text):
+    """Whether a reply ends by announcing a next step ("I'll start by reading the tests.") rather than answering."""
+    text = text.strip()
+    if not text or len(text) > 800 or text.endswith("?") or "```" in text:
+        return False
+    last = re.split(r"(?<=[.!?:])\s+", text)[-1]
+    return bool(ANNOUNCEMENT.search(last))
+
+
 def bare_json_object(text):
     """The JSON object a reply consists of (optionally in a code fence), or None."""
     try:
@@ -2440,6 +2484,7 @@ class Agent:
         if context:
             self.messages[-1]["context"] = context
         nudged = False
+        acted, announced = False, False  # any tool called in this request; asked once to act on a stated plan
         bad_calls = 0
         ran_since_edit, verify_nudged, edited_source = False, False, False
         versions, reverts = {}, {}  # file -> content digests after each change; file -> times changed back
@@ -2485,6 +2530,15 @@ class Agent:
                     "Your last message was only JSON, with no tool name, so no tool ran. To use a tool, call it "
                     f"by name ({', '.join(TOOL_NAMES)}). Otherwise, reply to me in plain text.")})
                 continue
+            if not tool_calls and not acted and not announced and announces_action(content):
+                # Some models describe their first step ("I'll start by listing the files") and stop there.
+                announced = True
+                print(dim("  └ the model described a step without taking it; asking it to go ahead"))
+                self.messages.append({"role": "assistant", "content": content})
+                self.messages.append({"role": "user", "content": ANNOUNCE_PROMPT})
+                trace("announce_nudge")
+                continue
+            acted = acted or bool(tool_calls)
             if (not tool_calls and edited_source and not ran_since_edit and not verify_nudged and not self.checks
                     and not self.tools.plan and VERIFY_NUDGE):
                 verify_nudged = True
@@ -2518,6 +2572,7 @@ class Agent:
                                   **({"thinking": self.last_thinking} if self.last_thinking else {})})
             after_read = False
             edited_this_turn = False
+            this_turn = set()
             for index, call in enumerate(tool_calls):
                 fn = call.get("function", {})
                 name = TOOL_NAME_ALIASES.get(fn.get("name", ""), fn.get("name", ""))
@@ -2527,9 +2582,14 @@ class Agent:
                     if isinstance(args, dict) else "invalid arguments"
                 print(cyan(f"● {name}") + dim(f"({preview})"))
                 signature = json.dumps([name, args], sort_keys=True, default=str)
-                repeats[signature] = repeats.get(signature, 0) + 1
+                duplicate = signature in this_turn and name in READ_ONLY_TOOLS
+                this_turn.add(signature)
+                if not duplicate:
+                    repeats[signature] = repeats.get(signature, 0) + 1
                 if looping:
                     result = REPEAT_STOP
+                elif duplicate:
+                    result = "Not run: this is the same call as one above in this message; see its result."
                 elif repeats[signature] >= REPEAT_LIMIT:
                     looping = warned
                     result = REPEAT_STOP if warned else REPEAT_NOTE.format(count=repeats[signature] - 1)

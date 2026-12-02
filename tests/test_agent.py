@@ -89,3 +89,32 @@ class OscillationTest(AgentTest):
         notes = [m["content"] for m in agent.messages if m.get("role") == "tool" and "undoing your" in m["content"]]
         self.assertEqual(len(notes), 3)
         self.assertEqual(len(fake.payloads), 4)
+
+
+def calls(*pairs):
+    return {"message": {"content": "", "tool_calls": [
+        {"function": {"name": name, "arguments": args}} for name, args in pairs]}}
+
+
+class FirstStepTest(AgentTest):
+    def test_announced_step_gets_one_nudge(self):
+        fake = localcode.ollama = FakeOllama(["I'll start by listing the files in the repository.",
+                                              calls(("list_dir", {})), "It's a shop."])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.run_agent(agent, "what is this project?")
+        self.assertEqual(len(fake.payloads), 3)
+        self.assertEqual(fake.payloads[1]["messages"][-1]["content"], localcode.ANNOUNCE_PROMPT)
+
+    def test_plain_answer_is_not_nudged(self):
+        fake = localcode.ollama = FakeOllama(["It's a shop. Let me know if you need more."])
+        self.run_agent(Agent("m", Tools(self.root, auto_approve=True)), "what is this project?")
+        self.assertEqual(len(fake.payloads), 1)
+
+    def test_identical_calls_in_one_message_run_once_and_do_not_stop_the_task(self):
+        empty = calls(("read_file", {}), ("read_file", {}))
+        fake = localcode.ollama = FakeOllama([empty, empty, calls(("read_file", {"path": "shop.py"})), "done"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "read shop.py"))
+        results = [m["content"] for m in fake.payloads[1]["messages"] if m["role"] == "tool"]
+        self.assertIn('read_file({"path": "shop.py"})', results[0])
+        self.assertIn("same call as one above", results[1])

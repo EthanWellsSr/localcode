@@ -170,3 +170,16 @@ class SearchTest(unittest.TestCase):
             result = Tools(tmp).search("paginate(")
         self.assertIn("literal text", result)
         self.assertIn("a.py:1:", result)
+
+
+class PathTest(unittest.TestCase):
+    def test_invented_absolute_prefix_maps_into_the_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "config.py").write_text("X = 1\n")
+            tools = Tools(root, auto_approve=True)
+            result = tools.call("read_file", {"path": "/Users/dev/workspace-1/pkg/config.py"})
+            self.assertIn("X = 1", result)
+            self.assertIn("used pkg/config.py", result)
+            self.assertTrue(tools.call("read_file", {"path": "/nope/missing.py"}).startswith("Error"))
