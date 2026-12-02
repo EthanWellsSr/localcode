@@ -1722,6 +1722,55 @@ def repo_map(tools, request, budget=None):
     return "\n".join(rows)
 
 
+def project_commands(root):
+    """Lines for the system prompt naming the Python command and the project's likely test command, so the model
+    doesn't spend steps on `python` or `pytest` where they don't exist."""
+    lines = []
+    python = "python3" if shutil.which("python3") else "python" if shutil.which("python") else None
+    try:
+        names = {e.name for e in root.iterdir()}
+    except OSError:
+        names = set()
+    test = None
+    if "package.json" in names:
+        try:
+            scripts = json.loads((root / "package.json").read_text(encoding="utf-8")).get("scripts", {})
+            test = "npm test" if "test" in scripts else None
+        except (OSError, ValueError, AttributeError):
+            pass
+    if test is None and "Cargo.toml" in names:
+        test = "cargo test"
+    if test is None and "go.mod" in names:
+        test = "go test ./..."
+    if test is None and python:
+        config = " ".join((root / n).read_text(encoding="utf-8", errors="replace")[:20000]
+                          for n in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini") if n in names)
+        has_tests = any(root.glob("test_*.py")) or any(root.glob("tests/test*.py")) or any(root.glob("test/test*.py"))
+        if "pytest" in config or ("conftest.py" in names and has_tests):
+            test = f"{python} -m pytest" if shutil.which("pytest") or _importable("pytest") else None
+        if test is None and has_tests:
+            test = f"{python} -m unittest"
+    if python:
+        lines.append(f"Python command: {python}" + (" (`python` isn't installed)" if python == "python3"
+                                                    and not shutil.which("python") else ""))
+    if test is None and "Makefile" in names:
+        try:
+            test = "make test" if re.search(r"(?m)^test:", (root / "Makefile").read_text(errors="replace")) else None
+        except OSError:
+            pass
+    if test:
+        lines.append(f"Likely test command: {test}")
+    return "\n".join(lines)
+
+
+def _importable(module):
+    import importlib.util
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def system_prompt(root):
     git = ""
     if (root / ".git").exists():
@@ -1741,6 +1790,7 @@ def system_prompt(root):
 Working directory: {root}
 Platform: {sys.platform}
 Shell for the bash tool: {SHELL_DESCRIPTION}
+{project_commands(root)}
 
 Top-level files:
 {listing}
@@ -2364,6 +2414,7 @@ class Agent:
         nudged = False
         bad_calls = 0
         ran_since_edit, verify_nudged, edited_source = False, False, False
+        versions, reverts = {}, {}  # file -> content digests after each change; file -> times changed back
         repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
         retry_prompt = None
         after_read = False
@@ -2456,6 +2507,11 @@ class Agent:
                     result = REPEAT_STOP if warned else REPEAT_NOTE.format(count=repeats[signature] - 1)
                     warned = True
                 else:
+                    if name in CHANGING_TOOLS and isinstance(args, dict):
+                        for path in call_paths(name, args):  # the version before this request's first change
+                            target = self.tools.resolve(path)
+                            if target not in versions and target.is_file():
+                                versions[target] = [sha256(target.read_bytes()).digest()]
                     try:
                         started = time.monotonic()
                         result = error or str(self.tools.call(name, args, model=model))
@@ -2470,10 +2526,27 @@ class Agent:
                 if name == "bash" and result.startswith("exit code"):
                     ran_since_edit = True
                 if name in CHANGING_TOOLS and result.startswith(CHANGED):
-                    if isinstance(args, dict) and any(Path(path).suffix in SOURCE_SUFFIXES
-                                                      for path in call_paths(name, args)):
+                    paths = call_paths(name, args) if isinstance(args, dict) else []
+                    if any(Path(path).suffix in SOURCE_SUFFIXES for path in paths):
                         ran_since_edit, edited_source = False, True
                     repeats.clear()
+                    # An edit that puts a file back the way it was earlier in this request undoes the model's own
+                    # work; models can flip between two versions until they run out of steps.
+                    for path in paths:
+                        target = self.tools.resolve(path)
+                        try:
+                            digest = sha256(target.read_bytes()).digest()
+                        except OSError:
+                            continue
+                        history = versions.setdefault(target, [])
+                        if digest in history[:-1]:
+                            reverts[target] = reverts.get(target, 0) + 1
+                            looping = looping or reverts[target] >= 3
+                            result += (f"\nNote: this puts {path} back exactly as it was a few steps ago, undoing your "
+                                       "own change. Don't flip between the two versions: rerun the tests or the "
+                                       "command, read the error, and fix its cause.")
+                            trace("revert", path=path, count=reverts[target])
+                        history.append(digest)
                     warned = False
                     self.edited = True
                     edited_this_turn = True

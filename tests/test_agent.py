@@ -75,3 +75,17 @@ class AgentTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OscillationTest(AgentTest):
+    def test_flip_flop_edits_are_flagged_then_stopped(self):
+        def edit(old, new):
+            return {"message": {"content": "", "tool_calls": [{"function": {"name": "edit_file", "arguments": {
+                "path": "shop.py", "old_string": old, "new_string": new}}}]}}
+        a, b = "sum(order)", "sum(order) + 1"
+        fake = localcode.ollama = FakeOllama([edit(a, b), edit(b, a), edit(a, b), edit(b, a), "done"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertFalse(self.run_agent(agent, "change total"))
+        notes = [m["content"] for m in agent.messages if m.get("role") == "tool" and "undoing your" in m["content"]]
+        self.assertEqual(len(notes), 3)
+        self.assertEqual(len(fake.payloads), 4)
