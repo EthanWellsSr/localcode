@@ -2052,6 +2052,7 @@ class Agent:
         self.checks = checks
         self.stop_on_pass = stop_on_pass
         self.show_stats = True
+        self.placement_checked = None  # the model whose GPU/CPU placement was last checked
         self.reset()
 
     def reset(self):
@@ -2257,6 +2258,15 @@ class Agent:
               prompt_secs=round(stats.get("prompt_eval_duration", 0) / 1e9, 2), thinking_chars=len(thinking),
               content=content, native=native, retry=bool(retry_prompt), constrained=constrain,
               calls=[c.get("function", {}).get("name") for c in tool_calls])
+        if stats.get("eval_count") and self.placement_checked != self.model:
+            self.placement_checked = self.model
+            share = gpu_share(self.model)
+            if share is not None and share < 0.98:
+                where = "entirely on the CPU" if share < 0.02 else f"{100 - round(share * 100)}% on the CPU"
+                print(yellow(f"  ! {self.model} doesn't fit in GPU memory and is running {where}, which is "
+                             "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "
+                                                           f"with LOCALCODE_NUM_CTX={NUM_CTX // 2}."))
+                trace("placement", gpu_share=round(share, 3))
         if stats.get("eval_count"):
             secs = stats.get("eval_duration", 1) / 1e9
             self.ctx_used = stats.get("prompt_eval_count", 0) + stats["eval_count"]
@@ -2545,6 +2555,42 @@ def model_details():
 
 
 
+def gpu_memory():
+    """(GB a model can use on the GPU, description), best effort: Apple silicon shares RAM with the GPU (macOS
+    lets the GPU wire about two thirds of it on smaller machines), NVIDIA cards report their own memory, and
+    anything else runs models on the CPU from RAM."""
+    try:
+        if sys.platform == "darwin":
+            ram = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+                                     timeout=5).stdout) / 2**30
+            arm = subprocess.run(["sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True,
+                                 timeout=5).stdout.strip() == "1"
+            if arm:
+                return ram * (0.67 if ram <= 36 else 0.75), f"{ram:.0f} GB unified memory"
+            return 0.0, f"{ram:.0f} GB RAM, no GPU Ollama can use"
+        if shutil.which("nvidia-smi"):
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            sizes = [int(x) / 1024 for x in out.split() if x.strip().isdigit()]
+            if sizes:
+                return max(sizes), f"{max(sizes):.0f} GB NVIDIA GPU"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 0.0, "no GPU found"
+
+
+def gpu_share(model):
+    """The share of a loaded model in GPU memory (0-1), or None when Ollama doesn't have it loaded."""
+    try:
+        for loaded in ollama("/api/ps").get("models", []):
+            if loaded.get("name") == model or loaded.get("model") == model:
+                size = loaded.get("size") or 0
+                return (loaded.get("size_vram", 0) / size) if size else None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return None
+
+
 def think_value(level):
     """The think value Ollama takes for a level name: on/off are booleans, other levels are sent as named."""
     return {"on": True, "off": False}.get(level, level)
@@ -2612,12 +2658,30 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
+_gpu = None
+
+
+def fits_gpu(size_bytes):
+    """Whether a model of this size, plus room for a 32k context, fits in GPU memory; None if there's no GPU."""
+    global _gpu
+    if _gpu is None:
+        _gpu = gpu_memory()
+    budget = _gpu[0]
+    return None if not budget else size_bytes / 2**30 + 1.5 * NUM_CTX / 32768 <= budget
+
+
 def pick_model(current, chooser=pick):
     models = model_details()
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
+
+    def placement(m):
+        fits = fits_gpu(m["size"])
+        return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU, slow")
+
     rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
             + ("  (current)" if m["name"] == current else "")
-            + ("  · native tools" if m["tools"] else "  · text fallback") for m in models]
+            + ("" if m["tools"] else "  · text fallback") + placement(m)
+            + ("  · recommended" if m["name"] == DEFAULT_MODEL else "") for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
              "Choose your Ollama model · type a name, size, or capability to filter")
