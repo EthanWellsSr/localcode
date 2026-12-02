@@ -89,8 +89,14 @@ class ReadSymbolTest(unittest.TestCase):
         result = self.tools.read_file("shop.py", symbol="helper")
         self.assertIn("   13| def helper():", result)
 
-    def test_missing_symbol_lists_outline(self):
+    def test_missing_symbol_in_small_file_returns_the_file(self):
         result = self.tools.read_file("shop.py", symbol="nothing")
+        self.assertTrue(result.startswith("No definition named nothing in shop.py; here is the whole file."))
+        self.assertIn("   13| def helper():", result)
+
+    def test_missing_symbol_in_large_file_lists_outline(self):
+        (self.root / "big.py").write_text(PY + "\n".join(f"x{i} = {i}" for i in range(3000)))
+        result = self.tools.read_file("big.py", symbol="nothing")
         self.assertTrue(result.startswith("Error: no definition named nothing"))
         self.assertIn("class Shop (4-10)", result)
 

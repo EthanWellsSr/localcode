@@ -899,6 +899,10 @@ class Tools:
         else:
             return f"Error: {path} does not exist"
         hits = [(f, sym) for f in files for sym in match_symbol(file_symbols(f), symbol)]
+        if not hits and base.is_file() and base.stat().st_size <= READ_BUDGET:
+            # Not code with definitions (package.json, a test of calls), or the name is wrong: the file is small,
+            # so give the model all of it rather than an error.
+            return f"No definition named {symbol} in {self.rel(base)}; here is the whole file.\n" + self.read_file(path)
         if not hits:
             where = self.rel(base) if path else "the project"
             outline = outline_text(file_symbols(base), 60) if base.is_file() else ""
@@ -1849,6 +1853,9 @@ def recover_tool_call(error):
     if not m:
         return []
     raw = m.group("raw").strip()
+    # Content in a JavaScript template literal (`...`) or Python triple quotes instead of a JSON string.
+    raw = re.sub(r'(:\s*)(`|"""|\'\'\')(.*?)\2(\s*[,}\]])', lambda g: g.group(1) + json.dumps(g.group(3)) + g.group(4),
+                 raw, flags=re.S)
     fixed = close_json(raw)
     if fixed is None:
         return []

@@ -108,6 +108,11 @@ class JsonRepairTest(unittest.TestCase):
         self.assertEqual(call["function"]["name"], "apply_files")
         self.assertEqual(call["function"]["arguments"]["files"][0]["content"], "x = 1\n")
 
+    def test_template_literal_content(self):
+        error = "error parsing tool call: raw='{\"path\": \"a.js\", \"content\": `let s = \"x\";\n`}', err=invalid character"
+        [call] = recover_tool_call(error)
+        self.assertEqual(call["function"]["arguments"], {"path": "a.js", "content": 'let s = "x";\n'})
+
     def test_unrecoverable(self):
         self.assertEqual(recover_tool_call("error parsing tool call: raw='{\"a\": 1}}', err=bad"), [])
 
