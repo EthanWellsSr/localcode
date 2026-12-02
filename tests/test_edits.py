@@ -121,3 +121,22 @@ class LooseFirstLineTest(unittest.TestCase):
         result, line, how = fuzzy_replace(js, old, new)
         self.assertEqual(result, "class R {\n  // Returns two.\n  dispatch(req) {\n    return 2;\n  }\n}\n")
         self.assertEqual((line, how), (2, "indentation"))
+
+
+class RemovalWarningTest(unittest.TestCase):
+    def setUp(self):
+        self.real, localcode.print_diff = localcode.print_diff, lambda *a, **k: None
+        self.addCleanup(setattr, localcode, "print_diff", self.real)
+
+    def test_replacing_a_used_function_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "handlers.py").write_text("def cancel(x):\n    return 1\n\n\ndef get(x):\n    return 2\n")
+            (root / "app.py").write_text("from handlers import cancel, get\n")
+            tools = Tools(root, auto_approve=True)
+            result = tools.call("edit_file", {"path": "handlers.py", "old_string": "def cancel(x):\n    return 1\n",
+                                              "new_string": "def receipt(x):\n    return 3\n"})
+            self.assertIn("deleted the definition of cancel (still used in app.py)", result)
+            result = tools.call("edit_file", {"path": "handlers.py", "old_string": "    return 2",
+                                              "new_string": "    return 22"})
+            self.assertNotIn("Warning", result)

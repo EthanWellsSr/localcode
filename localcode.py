@@ -1171,7 +1171,33 @@ class Tools:
         before = syntax_error(p, text)
         p.write_bytes((new.replace("\n", "\r\n") if windows else new).encode())
         self.applied_edits[p] = (operation, sha256(new.encode()).digest())
-        return message + self.parse_warning(p, new, before)
+        return message + self.parse_warning(p, new, before) + self.removal_warning(p, text, new)
+
+    def removal_warning(self, p, old, new):
+        """A warning when a change deletes a definition that code still uses.
+
+        Small models asked to add a function often replace its neighbor instead, then can't get it back."""
+        removed = declared_names(old) - declared_names(new)
+        if not removed or len(removed) > 3:
+            return ""
+        notes = []
+        for name in sorted(removed):
+            word = re.compile(rf"\b{re.escape(name)}\b")
+            users = [self.rel(p)] if word.search(new) else []
+            for f in self.source_files(limit=2000):
+                if len(users) >= 3:
+                    break
+                try:
+                    if f != p and f.stat().st_size < 300_000 and word.search(f.read_text(errors="replace")):
+                        users.append(self.rel(f))
+                except OSError:
+                    pass
+            if users:
+                notes.append(f"{name} (still used in {', '.join(users)})")
+        if not notes:
+            return ""
+        return (f"\nWarning: this change deleted the definition of {'; '.join(notes)}. If you meant to add code "
+                "next to it rather than replace it, put the original back (diff shows the removed lines).")
 
     def parse_warning(self, p, text, before):
         """A warning for the model when a file that parsed before a change doesn't parse after it."""
@@ -1604,6 +1630,10 @@ DECLARATION = re.compile(
     r"(?:static\s+)?(?:async\s+)?(?:abstract\s+)?"
     r"(?P<kind>def|class|function\*?|func|fn|interface|struct|enum|trait|impl|type|module)\s+"
     r"(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_$][\w$]*)")
+def declared_names(text):
+    return {m.group("name") for m in map(DECLARATION.match, text.splitlines()) if m}
+
+
 # const name = (...) => / function expressions, and JS/TS class methods: `  name(args) {`
 JS_BINDING = re.compile(r"^(?P<indent>[ \t]*)(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*="
                         r"\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)")
