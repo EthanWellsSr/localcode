@@ -2799,12 +2799,12 @@ _gpu = None
 
 
 def fits_gpu(size_bytes):
-    """Whether a model of this size, plus room for a 32k context, fits in GPU memory; None if there's no GPU."""
+    """Whether a model of this size, plus room for the context (about 2 GB at 32k), fits in GPU memory; None if there's no GPU."""
     global _gpu
     if _gpu is None:
         _gpu = gpu_memory()
     budget = _gpu[0]
-    return None if not budget else size_bytes / 2**30 + 1.5 * NUM_CTX / 32768 <= budget
+    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 32768 <= budget
 
 
 def pick_model(current, chooser=pick):
