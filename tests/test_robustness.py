@@ -183,3 +183,5 @@ class PathTest(unittest.TestCase):
             self.assertIn("X = 1", result)
             self.assertIn("used pkg/config.py", result)
             self.assertTrue(tools.call("read_file", {"path": "/nope/missing.py"}).startswith("Error"))
+            self.assertEqual(tools.resolve("/Users/dev/ws/pkg/new.py"), (root / "pkg" / "new.py").resolve())
+            self.assertEqual(tools.resolve("/nope/new.py"), Path("/nope/new.py").resolve())

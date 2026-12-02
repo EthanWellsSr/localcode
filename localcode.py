@@ -735,7 +735,9 @@ class Tools:
         # use the longest tail of it that names something in the project.
         for i in range(1, len(p.parts)):
             candidate = self.root.joinpath(*p.parts[i:])
-            if candidate.exists():
+            # An existing file, or a new one in an existing project subdirectory (not the root: /tmp/x.txt is
+            # more likely meant literally).
+            if candidate.exists() or len(p.parts) - i >= 2 and candidate.parent.is_dir():
                 self.remapped.append((str(path), self.rel(candidate.resolve())))
                 return candidate.resolve()
         return p
