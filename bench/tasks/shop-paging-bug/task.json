@@ -1,0 +1,6 @@
+{
+  "fixture": "shopkit",
+  "kind": "bugfix",
+  "prompt": "Customers report that when they browse products, the first product on page 2 is the same as the last product on page 1. Find the cause and fix it.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_paging", "tests.test_catalog", "tests.test_api", "tests.test_pricing"]
+}

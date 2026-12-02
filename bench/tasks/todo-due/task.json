@@ -1,0 +1,5 @@
+{
+  "kind": "feature",
+  "prompt": "Add due dates to this todo app. `add` takes an optional `--due YYYY-MM-DD`. Due dates are saved with the task, and `list` shows them after the title as ` (due YYYY-MM-DD)`; tasks without a due date print exactly as before. Add `list --overdue`, which shows only unfinished tasks whose due date is before today. Todo files saved before this change (without due dates) must still load.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_due", "tests.test_cli"]
+}

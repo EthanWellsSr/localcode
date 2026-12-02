@@ -1,0 +1,5 @@
+{
+  "kind": "feature",
+  "prompt": "Extend the router in src/router.js with two features. 1) Path parameters: a route path segment like :id matches any single non-empty segment, and the handler receives the values in req.params (for example /users/:id/posts/:postId matched against /users/7/posts/abc gives req.params = {id: \"7\", postId: \"abc\"}). Static routes keep working, and req.params is {} for them. 2) When a path matches a route but no route for that path has the request's method, return status 405 with an Allow header listing the allowed methods, comma-separated with a space (\"GET, POST\") in the order the routes were added, and body \"Method Not Allowed\". Run the tests with npm test.",
+  "grade": ["node", "--test"]
+}

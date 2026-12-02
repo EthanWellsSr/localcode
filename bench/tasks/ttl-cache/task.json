@@ -1,0 +1,5 @@
+{
+  "kind": "implement",
+  "prompt": "Implement TTLCache in cache.py exactly as its module docstring describes. Write a few tests of your own in test_cache.py and run them.",
+  "grade": ["python3", "-m", "unittest", "test_hidden_cache"]
+}

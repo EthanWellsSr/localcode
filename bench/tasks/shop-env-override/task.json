@@ -1,0 +1,6 @@
+{
+  "fixture": "shopkit",
+  "kind": "feature",
+  "prompt": "Let every shopkit setting be overridden by an environment variable named SHOPKIT_ followed by the setting name in upper case, for example SHOPKIT_TAX_RATE=0.2 or SHOPKIT_PAGE_SIZE=50. Environment variables win over values from the config file, and the value must be converted to the type of the setting's default (int, float or str). This should work whether or not a config file is given.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_env", "tests.test_catalog", "tests.test_api", "tests.test_pricing"]
+}

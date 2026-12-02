@@ -71,6 +71,28 @@ WEB_BUDGET = 16000  # chars of page text per web_fetch call
 WEB_MAX_BYTES = 5_000_000  # stop downloading a page after this much
 WEB_TIMEOUT = 30
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".cache"}
+TRACE_PATH = os.environ.get("LOCALCODE_TRACE")  # JSONL log of model turns and tool calls, for benchmarks
+
+
+def trace(event, **fields):
+    """Append one event to the LOCALCODE_TRACE file, when set. Long strings are cut; never fails the run."""
+    if not TRACE_PATH:
+        return
+
+    def short(value):
+        if isinstance(value, str):
+            return value if len(value) <= 600 else value[:400] + f"…[{len(value)} chars]…" + value[-150:]
+        if isinstance(value, dict):
+            return {k: short(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [short(v) for v in value[:20]]
+        return value
+
+    try:
+        with open(TRACE_PATH, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"t": round(time.time(), 3), "event": event, **short(fields)}, default=str) + "\n")
+    except OSError:
+        pass
 
 # ---------------------------------------------------------------- terminal UI
 
@@ -287,6 +309,78 @@ def crlf(data):
 def keep_line_endings(text, data):
     """New file text with the CRLF line endings of the file's current bytes, when it uses them throughout."""
     return text.replace("\r\n", "\n").replace("\n", "\r\n") if data is not None and crlf(data) else text
+
+
+READ_PREFIX = re.compile(r"^ *\d+\| ?")
+
+
+def strip_read_prefixes(text):
+    """Text copied from read_file output ("   12| code") without the line numbers, or None when it isn't."""
+    lines = text.split("\n")
+    if not any(line.strip() for line in lines) or not all(READ_PREFIX.match(line) or not line.strip() for line in lines):
+        return None
+    return "\n".join(READ_PREFIX.sub("", line, count=1) for line in lines)
+
+
+def _indent(line):
+    return line[:len(line) - len(line.lstrip())]
+
+
+def fuzzy_replace(text, old, new):
+    """Apply an edit whose old text differs from the file only in trailing whitespace or a consistent
+    indentation shift (a common small-model slip). Returns (new text, first line, how it matched) when exactly
+    one place matches, else None. new is shifted by the same indentation."""
+    old_lines = old.strip("\n").split("\n")
+    if not any(line.strip() for line in old_lines):
+        return None
+    lines = text.split("\n")
+    n, matches = len(old_lines), []
+    for i in range(len(lines) - n + 1):
+        window = lines[i:i + n]
+        if any(a.strip() != b.strip() for a, b in zip(window, old_lines)):
+            continue
+        shifts = {(_indent(a), _indent(b)) for a, b in zip(window, old_lines) if b.strip()}
+        # One consistent shift: every line's file indentation is the old indentation with the same prefix
+        # added (or removed).
+        added = {f[len(o):] if f.startswith(o) else None for f, o in shifts}
+        removed = {o[len(f):] if o.startswith(f) else None for f, o in shifts}
+        if len(added) == 1 and None not in added:
+            matches.append((i, "add", added.pop()))
+        elif len(removed) == 1 and None not in removed:
+            matches.append((i, "remove", removed.pop()))
+        if len(matches) > 1:
+            return None
+    if len(matches) != 1:
+        return None
+    i, how, delta = matches[0]
+    new_lines = new.strip("\n").split("\n") if new.strip("\n") else []
+    if delta:
+        new_lines = [(delta + line if how == "add" else line[len(delta):] if line.startswith(delta) else line.lstrip())
+                     if line.strip() else line for line in new_lines]
+    note = "indentation" if delta else "trailing whitespace"
+    return "\n".join(lines[:i] + new_lines + lines[i + n:]), i + 1, note
+
+
+def syntax_error(path, text):
+    """Why a Python, JSON or JavaScript file doesn't parse, or None. Other files aren't checked."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".py":
+            compile(text, str(path), "exec", dont_inherit=True)
+        elif suffix == ".json":
+            json.loads(text)
+        elif suffix in (".js", ".mjs", ".cjs") and shutil.which("node"):
+            result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                lines = [l for l in result.stderr.splitlines() if l.strip() and not l.startswith("Node.js")]
+                return " ".join(lines[:4])[:300] or "node --check failed"
+    except SyntaxError as e:
+        return f"{e.msg} (line {e.lineno})"
+    except ValueError as e:
+        return str(e)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def clip_output(text, limit):
@@ -554,7 +648,11 @@ class Tools:
         self.repair_reads.clear()
         self.applied_edits.clear()
 
-    def read_file(self, path, offset=1, limit=None, budget=READ_BUDGET):
+    def read_file(self, path=None, offset=1, limit=None, budget=READ_BUDGET, symbol=None):
+        if symbol:
+            return self.read_symbol(path, str(symbol), budget)
+        if not path:
+            return "Error: give a path, or a symbol to read a function or class by name"
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} is not a file"
@@ -591,6 +689,10 @@ class Tools:
             text += f"\n... showing lines {offset}-{end} of {len(lines)}."
             if limit is None or end < stop:
                 text += f" If needed, continue with offset={end + 1}."
+            rest = [sym for sym in file_symbols(p) if sym[3] > end or sym[2] < offset]
+            if rest:
+                text += ("\nOther definitions in this file (read one with symbol=\"Name\", or by line range):\n"
+                         + clip_output(outline_text(rest, 80), 2500))
         if repeated:
             text = (f"File unchanged since your earlier read; repeating lines {offset}-{end} of "
                     f"{self.rel(p)}:\n{text}")
@@ -619,6 +721,46 @@ class Tools:
         if skipped:
             paths = ", ".join(skipped)
             parts.append(f"Not read (output limit reached): {paths[:160]}. Read them in another call.")
+        return "\n\n".join(parts)
+
+    def source_files(self, base=None, limit=4000):
+        """Project source files, skipping ignored and hidden directories."""
+        return [f for f in islice((f for f in self._walk(base or self.root) if f.suffix in SOURCE_SUFFIXES), limit)]
+
+    def read_symbol(self, path, symbol, budget=READ_BUDGET):
+        """The source of a function, class or method by name, in one file or anywhere in the project."""
+        base = self.resolve(path) if path else self.root
+        if path:
+            denied = self.outside_denied("read_file", base)
+            if denied:
+                return denied
+        if base.is_file():
+            files = [base]
+        elif base.is_dir():
+            files = self.source_files(base)
+        else:
+            return f"Error: {path} does not exist"
+        hits = [(f, sym) for f in files for sym in match_symbol(file_symbols(f), symbol)]
+        if not hits:
+            where = self.rel(base) if path else "the project"
+            outline = outline_text(file_symbols(base), 60) if base.is_file() else ""
+            return (f"Error: no definition named {symbol} in {where}. Use search to find it."
+                    + (f"\nDefinitions in {self.rel(base)}:\n{outline}" if outline else ""))
+        parts, used = [], 0
+        for f, (name, kind, start, end) in hits:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            body = "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(start, min(end, len(lines)) + 1))
+            part = f"{self.rel(f)} lines {start}-{end} of {len(lines)} ({kind} {name}):\n{body}"
+            if parts and used + len(part) > budget:
+                rest = [f"{self.rel(g)}:{sym[2]} ({sym[1]} {sym[0]})" for g, sym in hits[len(parts):]]
+                parts.append("Also defined at: " + ", ".join(rest[:20]))
+                break
+            if len(part) > budget:
+                cut = part.rfind("\n", 0, budget)
+                part = part[:cut] + (f"\n... cut at the output limit; continue with read_file path={self.rel(f)} "
+                                     f"offset={start + part[:cut].count(chr(10))}")
+            parts.append(part)
+            used += len(part)
         return "\n\n".join(parts)
 
     def replacement_hint(self, path, source):
@@ -664,6 +806,8 @@ class Tools:
             print_diff((old or b"").decode(errors="replace"), new.decode(), self.rel(path))
         if not self.confirm("apply_files", paths, safe=True):
             return "User denied the batch."
+        before = {path: old is not None and syntax_error(path, old.decode(errors="replace"))
+                  for path, (old, _) in changes.items()}
 
         # Prepare each replacement and its backup alongside the target before applying any changes.
         with ExitStack() as stack:
@@ -699,10 +843,12 @@ class Tools:
                         remaining.append(self.rel(path))
                 suffix = f" Review these files manually: {', '.join(remaining)}." if remaining else " No file content changed."
                 return f"Error: batch failed: {error}.{suffix}"
-        for path in changes:
+        warnings = ""
+        for path, (old, new) in changes.items():
             self.applied_edits.pop(path, None)
             self.full_reads.pop(path, None)
-        return f"Applied {len(changes)} files: {paths}. Verify the diff and remaining requirements."
+            warnings += self.parse_warning(path, new.decode(errors="replace"), before[path])
+        return f"Applied {len(changes)} files: {paths}. Verify the diff and remaining requirements." + warnings
 
     def write_file(self, path, content):
         p = self.resolve(path)
@@ -711,10 +857,11 @@ class Tools:
         print_diff((data or b"").decode(errors="replace"), content, self.rel(p))
         if not self.confirm("write_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the write."
+        before = syntax_error(p, data.decode(errors="replace")) if data is not None else None
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(content.encode())
         self.applied_edits.pop(p, None)
-        return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}"
+        return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}" + self.parse_warning(p, content, before)
 
     def edit_file(self, path, old_string, new_string, replace_all=False):
         p = self.resolve(path)
@@ -736,6 +883,17 @@ class Tools:
         operation = (old_string, new_string, bool(replace_all))
         next_step = "Continue with any remaining changes, then use diff to verify."
         count = text.count(old_string)
+        unprefixed = strip_read_prefixes(old_string) if count == 0 else None
+        if unprefixed is not None and unprefixed and text.count(unprefixed):
+            # Copied with read_file's line numbers; take them off both sides.
+            old_string, count = unprefixed, text.count(unprefixed)
+            new_string = strip_read_prefixes(new_string) if strip_read_prefixes(new_string) is not None else new_string
+        fuzzy = fuzzy_replace(text, old_string, new_string) if count == 0 and not replace_all else None
+        if fuzzy:
+            new, line, how = fuzzy
+            return self._write_edit(p, text, new, windows, operation,
+                                    f"Edited {self.rel(p)} on line {line} (old_string matched after adjusting {how}). "
+                                    f"{next_step}")
         if count == 0:
             applied = self.applied_edits.get(p)
             if applied and applied[0] == operation and applied[1] == sha256(text.encode()).digest():
@@ -753,14 +911,26 @@ class Tools:
                     "or use replace_all when all matches should change."
                     + self.replacement_hint(p, data))
         new = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+        line = text.count("\n", 0, text.index(old_string)) + 1
+        where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
+        return self._write_edit(p, text, new, windows, operation, f"Edited {self.rel(p)} {where}. {next_step}")
+
+    def _write_edit(self, p, text, new, windows, operation, message):
         print_diff(text, new, self.rel(p))
         if not self.confirm("edit_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the edit."
+        before = syntax_error(p, text)
         p.write_bytes((new.replace("\n", "\r\n") if windows else new).encode())
         self.applied_edits[p] = (operation, sha256(new.encode()).digest())
-        line = text.count("\n", 0, text.index(old_string)) + 1
-        where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
-        return f"Edited {self.rel(p)} {where}. {next_step}"
+        return message + self.parse_warning(p, new, before)
+
+    def parse_warning(self, p, text, before):
+        """A warning for the model when a file that parsed before a change doesn't parse after it."""
+        if before:
+            return ""
+        error = syntax_error(p, text)
+        return (f"\nWarning: {self.rel(p)} no longer parses: {error}. Read the lines around it and fix this first."
+                if error else "")
 
     def list_dir(self, path="."):
         p = self.resolve(path)
@@ -980,10 +1150,13 @@ SHELL_DESCRIPTION = SHELL_LABEL + (" (Git Bash on Windows: use Unix commands and
                                    else "")
 S = {"type": "string"}
 TOOL_SCHEMAS = [
-    schema("read_file", "Read numbered source lines. For a search hit, set offset and limit to read just "
-           "the relevant range. Use project-relative paths.",
-           {"path": S, "offset": {"type": "integer", "description": "1-based start line; defaults to 1"},
-            "limit": {"type": "integer", "description": "maximum lines; defaults to 80"}}, ["path"]),
+    schema("read_file", "Read numbered source lines. To read one function, method or class, give its name as "
+           "symbol (path is then optional). For a search hit, set offset and limit to read just the relevant range. "
+           "Use project-relative paths.",
+           {"path": S, "symbol": {"type": "string", "description": "function, method or class name, e.g. "
+                                  "'parse_args' or 'Router.dispatch'"},
+            "offset": {"type": "integer", "description": "1-based start line; defaults to 1"},
+            "limit": {"type": "integer", "description": "maximum lines; defaults to 80"}}, []),
     schema("read_files", "Read the first page of each known file in one call. Use search or read_file "
            "with a line range when looking for specific code.",
            {"paths": {"type": "array", "items": S}}, ["paths"]),
@@ -1045,8 +1218,139 @@ DIRECT_TOOL_NOTE = (
 )
 
 
+# ---------------------------------------------------------------- symbols: outlines and reading by name
+
+DECLARATION = re.compile(
+    r"^(?P<indent>[ \t]*)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|private\s+|protected\s+)?"
+    r"(?:static\s+)?(?:async\s+)?(?:abstract\s+)?"
+    r"(?P<kind>def|class|function\*?|func|fn|interface|struct|enum|trait|impl|type|module)\s+"
+    r"(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_$][\w$]*)")
+# const name = (...) => / function expressions, and JS/TS class methods: `  name(args) {`
+JS_BINDING = re.compile(r"^(?P<indent>[ \t]*)(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*="
+                        r"\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)")
+JS_METHOD = re.compile(r"^(?P<indent>[ \t]+)(?:static\s+|async\s+|get\s+|set\s+)*(?P<name>[A-Za-z_$][\w$]*)\s*"
+                       r"\([^)]*\)\s*\{\s*$")
+NOT_METHODS = {"if", "for", "while", "switch", "catch", "return", "function", "with", "else"}
+_symbol_cache = {}
+
+
+def python_symbols(text):
+    import ast
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    out = []
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                start = min([child.lineno] + [d.lineno for d in child.decorator_list])
+                kind = "class" if isinstance(child, ast.ClassDef) else "def"
+                out.append((prefix + child.name, kind, start, child.end_lineno))
+                if kind == "class":
+                    visit(child, prefix + child.name + ".")
+    visit(tree, "")
+    return out
+
+
+def regex_symbols(text):
+    """Declarations in brace or indentation languages, each ending where its braces close (or, without
+    braces, before the next declaration at the same or a lower indentation)."""
+    lines = text.split("\n")
+    found = []
+    for i, line in enumerate(lines):
+        m = DECLARATION.match(line) or JS_BINDING.match(line)
+        kind = m.groupdict().get("kind") if m else None
+        if not m:
+            m = JS_METHOD.match(line)
+            if not m or m.group("name") in NOT_METHODS:
+                continue
+            kind = "method"
+        found.append([m.group("name"), (kind or "const").rstrip("*"), i + 1, len(m.group("indent").expandtabs(4))])
+    symbols, stack = [], []
+    def code(j):  # a line without strings and // comments, for counting braces
+        return re.sub(r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`[^`]*`|//.*$)", "", lines[j])
+
+    for name, kind, start, indent in found:
+        # A body in braces opens within the first few lines (before a ';' ends a one-line declaration).
+        opened = False
+        for j in range(start - 1, min(len(lines), start + 5)):
+            if "{" in code(j):
+                opened = True
+                break
+            if ";" in code(j):
+                break
+        end = start
+        if opened:
+            depth, seen = 0, False
+            for j in range(start - 1, min(len(lines), start + 5000)):
+                text_j = code(j)
+                depth += text_j.count("{") - text_j.count("}")
+                seen = seen or "{" in text_j
+                end = j + 1
+                if seen and depth <= 0:
+                    break
+        else:
+            nxt = next((s for _, _, s, ind in found if s > start and ind <= indent), len(lines) + 1)
+            end = max(start, nxt - 1)
+            while end > start and not lines[end - 1].strip():
+                end -= 1
+        while stack and not (stack[-1][1] <= start <= stack[-1][2] and stack[-1][3] < indent):
+            stack.pop()
+        qual = ".".join([s[0] for s in stack] + [name])
+        symbols.append((qual, kind, start, end))
+        if kind in ("class", "interface", "struct", "impl", "trait", "module", "enum"):
+            stack.append((name, start, end, indent))
+    return symbols
+
+
+def file_symbols(path, text=None):
+    """[(qualified name, kind, first line, last line)] for a source file; cached by modification time."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return []
+    cached = _symbol_cache.get(path)
+    if text is None and cached and cached[0] == mtime:
+        return cached[1]
+    if path.suffix not in SOURCE_SUFFIXES:
+        return []
+    if text is None:
+        try:
+            if path.stat().st_size > 2_000_000:
+                return []
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+    symbols = (python_symbols(text) if path.suffix == ".py" else None)
+    if symbols is None:
+        symbols = regex_symbols(text)
+    _symbol_cache[path] = (mtime, symbols)
+    return symbols
+
+
+def outline_text(symbols, limit=60):
+    """A compact outline: one symbol per line with its line range, nested names indented."""
+    rows = [f"{'  ' * name.count('.')}{kind} {name.rsplit('.', 1)[-1]} ({start}-{end})"
+            for name, kind, start, end in symbols[:limit]]
+    if len(symbols) > limit:
+        rows.append(f"... {len(symbols) - limit} more")
+    return "\n".join(rows)
+
+
+def match_symbol(symbols, wanted):
+    """Symbols named wanted: an exact qualified name (Class.method), else the last part of the name."""
+    wanted = wanted.strip().removesuffix("()")
+    exact = [s for s in symbols if s[0] == wanted]
+    return exact or [s for s in symbols if s[0].rsplit(".", 1)[-1] == wanted.rsplit(".", 1)[-1]
+                     and (("." not in wanted) or s[0].endswith(wanted))]
+
+
 def repo_map(tools, request):
-    """Summarize source paths and declarations to help the model choose files to read."""
+    """Source files with their top-level definitions and line numbers, most relevant to the request first.
+
+    Relevance: words and identifiers from the request found in a file's path or its definition names."""
     try:
         listing = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                                  cwd=tools.root, capture_output=True, timeout=3)
@@ -1054,39 +1358,42 @@ def repo_map(tools, request):
     except (OSError, subprocess.TimeoutExpired):
         paths = ()
     if not any(paths):
-        paths = (tools.rel(path) for path in islice(tools._walk(tools.root), 1200))
-    terms = set(re.findall(r"[a-z][a-z0-9]{3,}", request.lower()))
-    declarations = re.compile(r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:public\s+)?(?:async\s+)?"
-                              r"(?:def|func|fn|function|class|interface|type|const)\s+([\w$]+)")
-    imports = re.compile(r"(?:\bfrom\s*|\brequire\(\s*|\bimport\s*)['\"]([@.][^'\"\n]+)['\"]")
+        paths = (tools.rel(path) for path in islice(tools._walk(tools.root), 3000))
+    words = {w for w in re.findall(r"[a-z][a-z0-9]{3,}", request.lower())
+             if w not in {"this", "that", "with", "from", "have", "should", "file", "files", "code", "make",
+                          "when", "each", "into", "them", "then", "their", "there", "must", "only", "also"}}
+    identifiers = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*[_A-Z][A-Za-z0-9_]*|[a-z]+[A-Z]\w*", request))
 
-    def rank(name):
-        return len(terms.intersection(re.findall(r"[a-z][a-z0-9]{3,}", name.lower())))
+    def parts(name):  # "calc_total", "listProducts" -> {"calc", "total"}, {"list", "products"}
+        return {p.lower() for p in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", name) if len(p) >= 4}
 
     candidates = sorted({name for name in paths if Path(name).suffix in SOURCE_SUFFIXES
                          and not any(part.startswith(".") or part in IGNORED_DIRS for part in Path(name).parts)},
-                        key=lambda name: (-rank(name), name.count("/"), name))
+                        key=lambda name: (name.count("/"), name))
     entries = []
-    for name in candidates[:240]:
-        try:
-            path = tools.resolve(name)
-            if not tools.in_project(path) or not path.is_file():
-                continue
-            with path.open("rb") as source:
-                head = source.read(8192).decode(errors="replace")
-        except OSError:
+    for name in candidates[:600]:
+        path = tools.resolve(name)
+        if not tools.in_project(path) or not path.is_file():
             continue
-        symbols = list(dict.fromkeys(declarations.findall(head)))[:6]
-        dependencies = list(dict.fromkeys(imports.findall(head)))[:4]
-        row = name + (" | " + ", ".join(symbols) if symbols else "")
-        if dependencies:
-            row += " | imports " + ", ".join(dependencies)
-        entries.append((rank(name) * 2 + rank(" ".join(symbols + dependencies)), row[:350]))
+        symbols, score = [], 2 * len(words & parts(name.replace("/", " ")))
+        for sym in file_symbols(path):
+            short = sym[0].rsplit(".", 1)[-1]
+            hit = 3 * (short in identifiers or sym[0] in identifiers) + len(words & parts(short))
+            score += hit
+            if "." not in sym[0] or hit:  # top-level definitions, and methods that match the request
+                symbols.append(sym)
+        shown = symbols if score else symbols[:6]
+        row = name + (" | " + ", ".join(f"{n} {start}" for n, _, start, _ in shown[:12]) if shown else "")
+        if len(shown) > 12:
+            row += f", +{len(shown) - 12} more"
+        entries.append((score, row[:400]))
     entries.sort(key=lambda item: -item[0])
     budget = min(REPO_MAP_BUDGET, NUM_CTX // 5)
     rows = []
     for _, row in entries:
         if len(row) + 1 > budget:
+            if budget > 200:
+                rows.append(f"... {len(entries) - len(rows)} more files")
             break
         rows.append(row)
         budget -= len(row) + 1
@@ -1120,7 +1427,7 @@ Rules:
 - Use tools to look at the code before changing it. Never guess file contents.
 - If the user asks you to confirm your understanding or plan first, look around if you need to, then reply with what you understood and what you will do, and wait for their go-ahead before changing anything. Do the same for large or unclear tasks.
 - Follow the user's instructions about how to work, including ones at the end of a long message.
-- Use project-relative paths. If you need to locate code, search for a distinctive symbol or error message first. Set context=3 to see nearby lines, or use the matching line number to read a narrow range with offset and limit.
+- Use project-relative paths. To read a function, method or class, use read_file with symbol (for example symbol="Catalog.search"); the repository map lists definitions with line numbers. To locate other code, search for a distinctive name or message; set context=3 to see nearby lines, or read a narrow range with offset and limit.
 - Use read_files to read the first page of several known files and diff to inspect Git changes.
 - Read every existing file before changing it, including layouts and shared wiring. For coordinated changes across short files, read_files together, then use apply_files with complete contents. Preserve unrelated behavior. For a small or localized change, use edit_file with an exact old_string copied without the line-number prefix.
 - If an edit fails and returns a Current full file, make the next edit with apply_files using that source.
@@ -1210,7 +1517,8 @@ def parse_text_tool_calls(text):
     calls = []
     for name, body in XML_CALL_RE.findall(text):
         if name in TOOL_NAMES:
-            args = {k: (v if k in ("content", "old_string", "new_string", "command", "pattern", "path", "query", "include")
+            args = {k: (v if k in ("content", "old_string", "new_string", "command", "pattern", "path", "query", "include",
+                                  "symbol")
                         else coerce(v))
                     for k, v in XML_PARAM_RE.findall(body)}
             calls.append({"function": {"name": name, "arguments": args}})
@@ -1556,6 +1864,11 @@ class Agent:
         printer.finish(show_held=native or not tool_calls)
         if printer.needs_newline:
             print()
+        trace("turn", model=self.model, prompt_tokens=stats.get("prompt_eval_count"),
+              eval_tokens=stats.get("eval_count"), eval_secs=round(stats.get("eval_duration", 0) / 1e9, 2),
+              prompt_secs=round(stats.get("prompt_eval_duration", 0) / 1e9, 2), thinking_chars=len(thinking),
+              content=content, native=native, retry=bool(retry_prompt), constrained=constrain,
+              calls=[c.get("function", {}).get("name") for c in tool_calls])
         if stats.get("eval_count"):
             secs = stats.get("eval_duration", 1) / 1e9
             self.ctx_used = stats.get("prompt_eval_count", 0) + stats["eval_count"]
@@ -1617,13 +1930,15 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         self.request_starts.append(self.messages[-1])
         self.tools.request = user_input if request is None else request
+        trace("request", model=self.model, think=self.think, text=user_input)
         self.edited = False  # whether a file change succeeded in this request; /repair stops without one
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
         self.tools.applied_edits.clear()
         source_map = repo_map(self.tools, user_input)
-        self.request_context = ("\n\nRepository map (paths, symbols, and local imports). Read the relevant source "
-                                "files together before editing:\n" + source_map) if source_map else ""
+        self.request_context = ("\n\nRepository map (source files with their definitions and line numbers, most "
+                                "relevant first). Read a definition with read_file symbol=\"name\", or the files "
+                                "you will change in full, before editing:\n" + source_map) if source_map else ""
         if self.checks and not self.tools.plan:
             self.request_context += ("\n\nThe user configured checks that localcode will run after your edits. "
                                      "Inspect the actual diff and check the original requirements before finishing.")
@@ -1642,10 +1957,12 @@ class Agent:
                 content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
             except ContextTooLarge as error:
                 print(yellow(str(error)))
+                trace("end", status="context_too_large")
                 return False
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
+                    trace("end", status="empty_twice")
                     return False
                 print(dim("  └ model returned an empty reply; retrying"))
                 retry_prompt = ("Your previous reply was empty. Continue the original request. "
@@ -1675,9 +1992,11 @@ class Agent:
                         status = "Verification failed after the repair attempt. Changes are saved for review."
                         self.messages.append({"role": "assistant", "content": status})
                         print(yellow(status))
+                        trace("end", status="checks_failed")
                         return False
                     self.show_reply(content)
                 self.messages.append({"role": "assistant", "content": content})
+                trace("end", status="answered")
                 return
             self.messages.append({"role": "assistant", "content": content,
                                   **({"tool_calls": tool_calls} if native else {}),
@@ -1702,7 +2021,10 @@ class Agent:
                     warned = True
                 else:
                     try:
+                        started = time.monotonic()
                         result = error or str(self.tools.call(name, args, model=model))
+                        trace("tool", name=name, args=args if isinstance(args, dict) else str(fn.get("arguments")),
+                              result=result, secs=round(time.monotonic() - started, 2))
                     except KeyboardInterrupt:
                         # Answer this call and the rest, or the next request would carry unanswered tool calls.
                         for skipped in tool_calls[index:]:
@@ -1733,11 +2055,14 @@ class Agent:
                     status = "All configured checks passed. Stopped after verification."
                     self.messages.append({"role": "assistant", "content": status})
                     print(green(status))
+                    trace("end", status="checks_passed")
                     return
             if looping:
                 print(yellow("Stopped: the model kept repeating the same tool call."))
+                trace("end", status="looping")
                 return False
         print(yellow(f"Stopped after {MAX_STEPS} steps."))
+        trace("end", status="max_steps")
         if self.checks and changed and not self.tools.plan:
             print(yellow("Verification did not complete."))
         return False

@@ -1,0 +1,101 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import localcode
+from localcode import Tools, fuzzy_replace, strip_read_prefixes, syntax_error
+
+SOURCE = """class A:
+    def f(self):
+        x = 1
+        return x
+
+    def g(self):
+        return 2
+"""
+
+
+class FuzzyReplaceTest(unittest.TestCase):
+    def test_indent_shift_added(self):
+        new, line, how = fuzzy_replace(SOURCE, "def f(self):\n    x = 1\n    return x", "def f(self):\n    return 1")
+        self.assertIn("    def f(self):\n        return 1\n\n    def g", new)
+        self.assertEqual((line, how), (2, "indentation"))
+
+    def test_indent_shift_removed(self):
+        old = "            x = 1\n            return x"
+        new, _, _ = fuzzy_replace(SOURCE, old, "            return 1")
+        self.assertIn("    def f(self):\n        return 1\n", new)
+
+    def test_trailing_whitespace(self):
+        new, _, how = fuzzy_replace(SOURCE, "        x = 1   \n        return x", "        return 1")
+        self.assertEqual(how, "trailing whitespace")
+        self.assertIn("    def f(self):\n        return 1\n", new)
+
+    def test_ambiguous_is_refused(self):
+        text = "if a:\n    pass\nif b:\n    pass\n"
+        self.assertIsNone(fuzzy_replace(text, "pass  ", "return"))
+
+    def test_inconsistent_indent_is_refused(self):
+        self.assertIsNone(fuzzy_replace(SOURCE, "def f(self):\nx = 1", "y"))
+
+    def test_different_text_is_refused(self):
+        self.assertIsNone(fuzzy_replace(SOURCE, "x = 2", "y"))
+
+
+class ReadPrefixTest(unittest.TestCase):
+    def test_strip(self):
+        self.assertEqual(strip_read_prefixes("    3|         x = 1\n    4|         return x"),
+                         "        x = 1\n        return x")
+
+    def test_not_prefixed(self):
+        self.assertIsNone(strip_read_prefixes("x = 1\n    4| y"))
+
+
+class EditFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.py").write_text(SOURCE)
+        self.tools = Tools(self.root, auto_approve=True)
+        self._print_diff = localcode.print_diff
+        localcode.print_diff = lambda *a, **k: None
+
+    def tearDown(self):
+        localcode.print_diff = self._print_diff
+        self.tmp.cleanup()
+
+    def test_prefixed_old_string(self):
+        result = self.tools.edit_file("a.py", "    3|         x = 1", "    3|         x = 5")
+        self.assertTrue(result.startswith("Edited a.py on line 3"), result)
+        self.assertIn("        x = 5\n", (self.root / "a.py").read_text())
+
+    def test_fuzzy_edit_reports_how(self):
+        result = self.tools.edit_file("a.py", "x = 1\nreturn x", "return 1")
+        self.assertIn("matched after adjusting indentation", result)
+        self.assertIn("    def f(self):\n        return 1\n", (self.root / "a.py").read_text())
+
+    def test_syntax_warning(self):
+        result = self.tools.edit_file("a.py", "        return 2", "        return (2")
+        self.assertIn("no longer parses", result)
+
+    def test_no_warning_when_already_broken(self):
+        (self.root / "b.py").write_text("def broken(:\n    pass\n")
+        result = self.tools.edit_file("b.py", "    pass", "    return 1")
+        self.assertNotIn("no longer parses", result)
+
+    def test_write_file_warning(self):
+        result = self.tools.write_file("c.json", "{bad json")
+        self.assertIn("no longer parses", result)
+
+
+class SyntaxErrorTest(unittest.TestCase):
+    def test_python(self):
+        self.assertIsNone(syntax_error(Path("x.py"), "x = 1\n"))
+        self.assertIn("line 1", syntax_error(Path("x.py"), "x = (\n"))
+
+    def test_unchecked_suffix(self):
+        self.assertIsNone(syntax_error(Path("x.txt"), "(((("))
+
+
+if __name__ == "__main__":
+    unittest.main()
