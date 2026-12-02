@@ -36,7 +36,7 @@ class FuzzyReplaceTest(unittest.TestCase):
         self.assertIsNone(fuzzy_replace(text, "pass  ", "return"))
 
     def test_inconsistent_indent_is_refused(self):
-        self.assertIsNone(fuzzy_replace(SOURCE, "def f(self):\nx = 1", "y"))
+        self.assertIsNone(fuzzy_replace(SOURCE, "def f(self):\nx = 1\n        return x", "y"))
 
     def test_different_text_is_refused(self):
         self.assertIsNone(fuzzy_replace(SOURCE, "x = 2", "y"))
@@ -111,3 +111,13 @@ class EditMissTest(unittest.TestCase):
             self.assertIn("    3|         x = 1", first)
             second = tools.edit_file("a.py", "        y = 1\n        return y", "        return 3")
             self.assertIn("Current full file a.py", second)
+
+
+class LooseFirstLineTest(unittest.TestCase):
+    def test_first_line_started_mid_line(self):
+        js = "class R {\n  // Returns a value.\n  dispatch(req) {\n    return 1;\n  }\n}\n"
+        old = "// Returns a value.\n   dispatch(req) {\n     return 1;"
+        new = "// Returns two.\n   dispatch(req) {\n     return 2;"
+        result, line, how = fuzzy_replace(js, old, new)
+        self.assertEqual(result, "class R {\n  // Returns two.\n  dispatch(req) {\n    return 2;\n  }\n}\n")
+        self.assertEqual((line, how), (2, "indentation"))

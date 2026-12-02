@@ -326,39 +326,67 @@ def _indent(line):
     return line[:len(line) - len(line.lstrip())]
 
 
+def _shift(pairs):
+    """The one indentation change ("add" or "remove", prefix) turning every old line's indentation into the
+    file's, or None when the lines don't shift consistently. pairs: (file indent, old indent)."""
+    added = {f[len(o):] if f.startswith(o) else None for f, o in pairs}
+    removed = {o[len(f):] if o.startswith(f) else None for f, o in pairs}
+    if len(added) == 1 and None not in added:
+        return "add", added.pop()
+    if len(removed) == 1 and None not in removed:
+        return "remove", removed.pop()
+    return None
+
+
 def fuzzy_replace(text, old, new):
     """Apply an edit whose old text differs from the file only in trailing whitespace or a consistent
-    indentation shift (a common small-model slip). Returns (new text, first line, how it matched) when exactly
-    one place matches, else None. new is shifted by the same indentation."""
+    indentation shift (a common small-model slip). The first line may be indented differently from the rest,
+    since models often start old_string partway into a line. Returns (new text, first line, how it matched)
+    when exactly one place matches, else None. new is shifted the same way."""
     old_lines = old.strip("\n").split("\n")
     if not any(line.strip() for line in old_lines):
         return None
     lines = text.split("\n")
-    n, matches = len(old_lines), []
-    for i in range(len(lines) - n + 1):
-        window = lines[i:i + n]
-        if any(a.strip() != b.strip() for a, b in zip(window, old_lines)):
-            continue
-        shifts = {(_indent(a), _indent(b)) for a, b in zip(window, old_lines) if b.strip()}
-        # One consistent shift: every line's file indentation is the old indentation with the same prefix
-        # added (or removed).
-        added = {f[len(o):] if f.startswith(o) else None for f, o in shifts}
-        removed = {o[len(f):] if o.startswith(f) else None for f, o in shifts}
-        if len(added) == 1 and None not in added:
-            matches.append((i, "add", added.pop()))
-        elif len(removed) == 1 and None not in removed:
-            matches.append((i, "remove", removed.pop()))
-        if len(matches) > 1:
-            return None
+    n = len(old_lines)
+    for loose_first in (False, True):
+        if loose_first and (n < 2 or not any(line.strip() for line in old_lines[1:])):
+            break
+        matches = []
+        for i in range(len(lines) - n + 1):
+            window = lines[i:i + n]
+            if any(a.strip() != b.strip() for a, b in zip(window, old_lines)):
+                continue
+            pairs = [(_indent(a), _indent(b)) for a, b in zip(window, old_lines) if b.strip()]
+            shift = _shift(pairs[1:] if loose_first else pairs)
+            if shift:
+                matches.append((i, shift))
+            if len(matches) > 1:
+                return None
+        if len(matches) == 1:
+            break
+    else:
+        return None
     if len(matches) != 1:
         return None
-    i, how, delta = matches[0]
+    i, (how, delta) = matches[0]
     new_lines = new.strip("\n").split("\n") if new.strip("\n") else []
-    if delta:
-        new_lines = [(delta + line if how == "add" else line[len(delta):] if line.startswith(delta) else line.lstrip())
-                     if line.strip() else line for line in new_lines]
-    note = "indentation" if delta else "trailing whitespace"
-    return "\n".join(lines[:i] + new_lines + lines[i + n:]), i + 1, note
+
+    def move(line):
+        if not line.strip() or not delta:
+            return line
+        if how == "add":
+            return delta + line
+        return line[len(delta):] if line.startswith(delta) else line.lstrip()
+
+    first_file, first_old = _indent(lines[i]), _indent(old_lines[0])
+    shifted = [move(line) for line in new_lines]
+    if new_lines and loose_first:
+        # The first new line takes the file line's indentation, keeping any indent it adds beyond the old line.
+        head = new_lines[0]
+        extra = _indent(head)[len(first_old):] if _indent(head).startswith(first_old) else ""
+        shifted[0] = first_file + extra + head.lstrip()
+    note = "indentation" if delta or first_file != first_old else "trailing whitespace"
+    return "\n".join(lines[:i] + shifted + lines[i + n:]), i + 1, note
 
 
 PATCH_START = ("*** Begin Patch", "*** Update File:", "*** Add File:", "*** Delete File:", "diff --git", "--- ", "@@")
