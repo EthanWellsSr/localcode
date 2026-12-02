@@ -1,0 +1,7 @@
+{
+  "fixture": "shopkit",
+  "kind": "refactor",
+  "prompt": "Rename the function calc_total to order_total everywhere in this project: its definition, every import and call, and the tests. Behaviour must not change and the test suite must still pass.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_rename", "tests.test_catalog", "tests.test_api", "tests.test_pricing"],
+  "solution_cmd": ["python3", "-c", "import pathlib\nfor p in pathlib.Path('.').rglob('*.py'):\n  t=p.read_text()\n  if 'calc_total' in t: p.write_text(t.replace('calc_total','order_total'))"]
+}

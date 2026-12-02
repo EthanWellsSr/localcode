@@ -1,0 +1,5 @@
+{
+  "kind": "fix-tests",
+  "prompt": "The test suite fails (run python3 -m unittest). Fix the code in textstats/ so every test passes. Don't change the tests.",
+  "grade": ["python3", "_grade_textstats.py"]
+}

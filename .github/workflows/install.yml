@@ -1,5 +1,5 @@
 # Runs the one-line installers on fresh macOS, Ubuntu and Windows machines, from this commit's branch, then
-# checks the installed command and --update. Not a unit-test suite (see AGENTS.md).
+# checks the installed command and --update. The unit tests are in tests.yml.
 name: Install
 
 on:

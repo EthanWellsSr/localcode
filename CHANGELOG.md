@@ -2,6 +2,20 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## Unreleased
+
+- The default model is now `gemma4:26b-a4b-it-qat`: on a 24 GB Mac it passed every benchmark task twice (22/22) against 19/22 for `gpt-oss:20b`. The first run offers the recommended model for your GPU memory, and `/model` marks which models fit the GPU. See `bench/RESULTS.md`.
+- `read_file` reads a function, class or method by name (`symbol`), in one file or anywhere in the project. The repository map lists definitions with line numbers, ranks files by the request, and travels with the request so Ollama's prompt cache stays valid.
+- Edits that differ only in indentation, trailing spaces, copied line-number prefixes or separator spaces are matched; a miss shows the closest lines. Unified diffs and `*** Begin Patch` blocks are applied.
+- Malformed tool calls (truncated JSON, template literals, unknown tool or argument names, no arguments) are repaired or answered with an example. Invented absolute paths are mapped into the project.
+- Writing a fragment over a whole file is refused once; deleting a definition still in use, or leaving a Python, JSON or JavaScript file unparseable, gets a warning. `apply_files` shows every file it needs read in one error.
+- Loops are caught: flip-flopping a file between two versions, replies that repeat themselves, and duplicate calls in one message. Replies are capped at `LOCALCODE_MAX_OUTPUT` tokens.
+- A model that announces a step without taking it is asked to go ahead; one that changed source files without running anything is asked to test first (`LOCALCODE_VERIFY_NUDGE=0` turns this off).
+- The system prompt names the project's likely test command and says when only `python3` exists.
+- Warn when a model runs partly on the CPU; show Ollama's error message, with a hint when a model doesn't fit in memory.
+- Add `/init` to write an `AGENTS.md` for a project, and show a `!` prompt in shell mode.
+- Add unit tests, GitHub Actions on Linux, macOS and Windows, and `bench/` for benchmarking models on realistic tasks.
+
 ## v1.6.0 — 2026-11-30
 
 - Install with one line: `curl -fsSL https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.sh | sh` on macOS and Linux, `irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | iex` on Windows. No pip or virtual environment; the installer asks before installing Ollama.

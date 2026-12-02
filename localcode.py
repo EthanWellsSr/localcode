@@ -50,9 +50,10 @@ from localcode_ui import (
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
-DEFAULT_MODEL = "gpt-oss:20b"
+DEFAULT_MODEL = "gemma4:26b-a4b-it-qat"
 VERSION = "1.6.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
+MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
 MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
@@ -71,6 +72,28 @@ WEB_BUDGET = 16000  # chars of page text per web_fetch call
 WEB_MAX_BYTES = 5_000_000  # stop downloading a page after this much
 WEB_TIMEOUT = 30
 IGNORED_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".cache"}
+TRACE_PATH = os.environ.get("LOCALCODE_TRACE")  # JSONL log of model turns and tool calls, for benchmarks
+
+
+def trace(event, **fields):
+    """Append one event to the LOCALCODE_TRACE file, when set. Long strings are cut; never fails the run."""
+    if not TRACE_PATH:
+        return
+
+    def short(value):
+        if isinstance(value, str):
+            return value if len(value) <= 600 else value[:400] + f"…[{len(value)} chars]…" + value[-150:]
+        if isinstance(value, dict):
+            return {k: short(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [short(v) for v in value[:20]]
+        return value
+
+    try:
+        with open(TRACE_PATH, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"t": round(time.time(), 3), "event": event, **short(fields)}, default=str) + "\n")
+    except OSError:
+        pass
 
 # ---------------------------------------------------------------- terminal UI
 
@@ -289,6 +312,255 @@ def keep_line_endings(text, data):
     return text.replace("\r\n", "\n").replace("\n", "\r\n") if data is not None and crlf(data) else text
 
 
+READ_PREFIX = re.compile(r"^ *\d+\| ?")
+
+
+def strip_read_prefixes(text):
+    """Text copied from read_file output ("   12| code") without the line numbers, or None when it isn't."""
+    lines = text.split("\n")
+    if not any(line.strip() for line in lines) or not all(READ_PREFIX.match(line) or not line.strip() for line in lines):
+        return None
+    return "\n".join(READ_PREFIX.sub("", line, count=1) for line in lines)
+
+
+def _indent(line):
+    return line[:len(line) - len(line.lstrip())]
+
+
+def _shift(pairs):
+    """The one indentation change ("add" or "remove", prefix) turning every old line's indentation into the
+    file's, or None when the lines don't shift consistently. pairs: (file indent, old indent)."""
+    added = {f[len(o):] if f.startswith(o) else None for f, o in pairs}
+    removed = {o[len(f):] if o.startswith(f) else None for f, o in pairs}
+    if len(added) == 1 and None not in added:
+        return "add", added.pop()
+    if len(removed) == 1 and None not in removed:
+        return "remove", removed.pop()
+    return None
+
+
+def fuzzy_replace(text, old, new):
+    """Apply an edit whose old text differs from the file only in trailing whitespace or a consistent
+    indentation shift (a common small-model slip). The first line may be indented differently from the rest,
+    since models often start old_string partway into a line. Returns (new text, first line, how it matched)
+    when exactly one place matches, else None. new is shifted the same way."""
+    old_lines = old.strip("\n").split("\n")
+    if not any(line.strip() for line in old_lines):
+        return None
+    lines = text.split("\n")
+    n = len(old_lines)
+    for loose_first in (False, True):
+        if loose_first and (n < 2 or not any(line.strip() for line in old_lines[1:])):
+            break
+        matches = []
+        for i in range(len(lines) - n + 1):
+            window = lines[i:i + n]
+            if any(a.strip() != b.strip() for a, b in zip(window, old_lines)):
+                continue
+            pairs = [(_indent(a), _indent(b)) for a, b in zip(window, old_lines) if b.strip()]
+            shift = _shift(pairs[1:] if loose_first else pairs)
+            if shift:
+                matches.append((i, shift))
+            if len(matches) > 1:
+                return None
+        if len(matches) == 1:
+            break
+    else:
+        return None
+    if len(matches) != 1:
+        return None
+    i, (how, delta) = matches[0]
+    new_lines = new.strip("\n").split("\n") if new.strip("\n") else []
+
+    def move(line):
+        if not line.strip() or not delta:
+            return line
+        if how == "add":
+            return delta + line
+        return line[len(delta):] if line.startswith(delta) else line.lstrip()
+
+    first_file, first_old = _indent(lines[i]), _indent(old_lines[0])
+    shifted = [move(line) for line in new_lines]
+    if new_lines and loose_first:
+        # The first new line takes the file line's indentation, keeping any indent it adds beyond the old line.
+        head = new_lines[0]
+        extra = _indent(head)[len(first_old):] if _indent(head).startswith(first_old) else ""
+        shifted[0] = first_file + extra + head.lstrip()
+    note = "indentation" if delta or first_file != first_old else "trailing whitespace"
+    return "\n".join(lines[:i] + shifted + lines[i + n:]), i + 1, note
+
+
+PATCH_START = ("*** Begin Patch", "*** Update File:", "*** Add File:", "*** Delete File:", "diff --git", "--- ", "@@")
+
+
+def looks_like_patch(text):
+    """Whether text is a diff (unified, git or the *** Begin Patch format) rather than file content."""
+    stripped = text.lstrip()
+    if not stripped.startswith(PATCH_START):
+        return False
+    lines = stripped.split("\n")
+    return (any(l.startswith("@@") for l in lines) or stripped.startswith(("*** Add File:", "*** Delete File:"))
+            or "*** Begin Patch" in lines[0]) and any(l[:1] in "+-" for l in lines[1:] if l)
+
+
+def parse_patch(text, default_path=None):
+    """Split a patch into [(action, path, hunks)], each hunk a (old text, new text) pair.
+
+    Understands unified diffs (--- a/x, +++ b/x, @@ -1,2 +1,3 @@), the *** Begin Patch format with *** Update
+    File / *** Add File / *** Delete File, and bare @@ hunks for default_path. Context lines are in both old and
+    new; blank lines inside a hunk count as context."""
+    files, current, hunk = [], None, None
+
+    def start_file(action, path):
+        nonlocal current, hunk
+        current, hunk = [action, path.strip(), []], None
+        files.append(current)
+
+    def close_hunk():
+        nonlocal hunk
+        if hunk is not None and current is not None and (hunk[0] or hunk[1]):
+            current[2].append(("\n".join(hunk[0]), "\n".join(hunk[1])))
+        hunk = None
+
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.startswith(("*** Begin Patch", "*** End Patch", "*** End of File", "diff --git", "index ")):
+            continue
+        header = re.match(r"\*\*\* (Update|Add|Delete) File: (.+)", line)
+        if header:
+            close_hunk()
+            start_file(header.group(1).lower(), header.group(2))
+            continue
+        if line.startswith("--- "):
+            close_hunk()
+            name = line[4:].split("\t")[0].strip()
+            start_file("update", name[2:] if name.startswith(("a/", "b/")) else name)
+            continue
+        if line.startswith("+++ ") and current is not None and hunk is None:
+            name = line[4:].split("\t")[0].strip()
+            if name != "/dev/null":
+                current[1] = name[2:] if name.startswith(("a/", "b/")) else name
+            if current[1] == "/dev/null":
+                current[0] = "add"
+            continue
+        if line.startswith("*** Move to:"):
+            continue
+        if line.startswith("@@"):
+            close_hunk()
+            if current is None:
+                start_file("update", default_path or "")
+            hunk = ([], [])
+            continue
+        if current is None:
+            if default_path is None or not line[:1] in "+- ":
+                continue
+            start_file("update", default_path)
+        if hunk is None:
+            hunk = ([], [])
+        if line.startswith("+"):
+            hunk[1].append(line[1:])
+        elif line.startswith("-"):
+            hunk[0].append(line[1:])
+        elif line.startswith(" ") or not line:
+            hunk[0].append(line[1:])
+            hunk[1].append(line[1:])
+        elif line.startswith("\\"):  # \ No newline at end of file
+            continue
+        else:  # a context line that lost its leading space
+            hunk[0].append(line)
+            hunk[1].append(line)
+    close_hunk()
+    for f in files:  # trailing blank context lines are usually just the end of the text
+        f[2] = [(old.rstrip("\n") if old.strip() else old, new.rstrip("\n") if old.strip() else new)
+                for old, new in f[2]]
+    return [tuple(f) for f in files if f[1]]
+
+
+def apply_hunks(text, hunks):
+    """Apply patch hunks to text in order. Returns (new text, None) or (None, why a hunk didn't apply)."""
+    for number, (old, new) in enumerate(hunks, 1):
+        if not old.strip():
+            text = text + ("" if text.endswith("\n") or not text else "\n") + new + "\n"
+            continue
+        count = text.count(old)
+        if count == 1:
+            text = text.replace(old, new, 1)
+            continue
+        if count > 1:
+            return None, f"hunk {number} matches {count} places; add more context lines"
+        fuzzy = fuzzy_replace(text, old, new)
+        if not fuzzy:
+            first = next((l for l in old.split("\n") if l.strip()), "")
+            return None, f"hunk {number} doesn't match the file (it starts with {first.strip()[:80]!r})"
+        text = fuzzy[0]
+    return text, None
+
+
+def lost_definitions(path, old, new):
+    """The top-level definitions a whole-file rewrite would delete, when it looks like a fragment written over a
+    file (most definitions gone and the file much shorter); else []."""
+    if path.suffix not in SOURCE_SUFFIXES:
+        return []
+
+    def top(text):
+        symbols = (python_symbols(text) if path.suffix == ".py" else None) or regex_symbols(text)
+        return [name for name, *_ in symbols if "." not in name]
+
+    old_names, new_names = top(old), set(top(new))
+    lost = [name for name in old_names if name not in new_names]
+    old_lines = sum(1 for line in old.splitlines() if line.strip())
+    new_lines = sum(1 for line in new.splitlines() if line.strip())
+    if old_lines >= 15 and new_lines < 0.6 * old_lines and len(lost) >= max(2, len(old_names) // 2):
+        return lost
+    return []
+
+
+def closest_lines(text, old, context=2):
+    """The 1-based line range of text most like old (plus a little context), or None if nothing is close."""
+    from difflib import SequenceMatcher
+    lines = text.split("\n")
+    wanted = [line.strip() for line in old.strip("\n").split("\n")]
+    if not any(wanted) or len(lines) > 5000:
+        return None
+    target = "\n".join(wanted)
+    stripped = [line.strip() for line in lines]
+    best, where = 0.0, None
+    size = len(wanted)
+    first = wanted[0]
+    for i in range(0, max(1, len(lines) - size + 1)):
+        window = stripped[i:i + size]
+        matcher = SequenceMatcher(None, "\n".join(window), target, autojunk=False)
+        if matcher.real_quick_ratio() <= best or matcher.quick_ratio() <= best:
+            continue
+        ratio = matcher.ratio() + (0.05 if window and window[0] == first else 0)
+        if ratio > best:
+            best, where = ratio, i
+    if where is None or best < 0.5:
+        return None
+    return max(1, where + 1 - context), min(len(lines), where + size + context)
+
+
+def syntax_error(path, text):
+    """Why a Python, JSON or JavaScript file doesn't parse, or None. Other files aren't checked."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".py":
+            compile(text, str(path), "exec", dont_inherit=True)
+        elif suffix == ".json":
+            json.loads(text)
+        elif suffix in (".js", ".mjs", ".cjs") and shutil.which("node"):
+            result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                lines = [l for l in result.stderr.splitlines() if l.strip() and not l.startswith("Node.js")]
+                return " ".join(lines[:4])[:300] or "node --check failed"
+    except SyntaxError as e:
+        return f"{e.msg} (line {e.lineno})"
+    except ValueError as e:
+        return str(e)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def clip_output(text, limit):
     """Keep the start and the end of long output on whole lines; failures and summaries are usually at the end."""
     if len(text) <= limit:
@@ -356,6 +628,11 @@ REPEAT_NOTE = ("Not run: you already made this exact call {count} times with no 
                "result would be the same. Use what you have, try a different approach, or give your final answer "
                "and say what is blocking you.")
 REPEAT_STOP = "Not run: localcode stopped the task because the same tool calls kept repeating."
+VERIFY_NUDGE = os.environ.get("LOCALCODE_VERIFY_NUDGE", "1") != "0"
+VERIFY_PROMPT = ("Before you finish: you changed files but haven't run anything since your last change. Run the "
+                 "project's tests, or a quick command that exercises the change (for example python3 -m unittest, "
+                 "npm test, or the script itself), and fix any failure. If there is nothing sensible to run, reply "
+                 "with your final answer again.")
 
 
 def is_safe_command(command, root, request="", read_only=False):
@@ -441,16 +718,33 @@ class Tools:
         self.full_reads = {}  # path -> fingerprint of the full file returned in this request
         self.repair_reads = {}  # path -> fingerprint already included in an edit error
         self.applied_edits = {}  # path -> (operation, fingerprint of the resulting text) for the current request
+        self.rewrite_warned = set()  # (path, content fingerprint) of rewrites refused once; sent again, they apply
+        self.edit_misses = {}  # path -> edit_file calls whose old_string wasn't found, in this request
+        self.remapped = []  # (path the model gave, project path used instead) during the current call
         self.request = ""  # the user's latest message; /auto pushes only when it asks to
         self.plan = False  # /plan: only tools that look are allowed
 
     def resolve(self, path):
         p = Path(os.path.expanduser(path or "."))
-        return (p if p.is_absolute() else self.root / p).resolve()
+        if not p.is_absolute():
+            return (self.root / p).resolve()
+        p = p.resolve()
+        if p.exists() or self.root in p.parents or p == self.root:
+            return p
+        # Small models invent an absolute prefix (/Users/dev/workspace/pkg/mod.py) for a project-relative path;
+        # use the longest tail of it that names something in the project.
+        for i in range(1, len(p.parts)):
+            candidate = self.root.joinpath(*p.parts[i:])
+            # An existing file, or a new one in an existing project subdirectory (not the root: /tmp/x.txt is
+            # more likely meant literally).
+            if candidate.exists() or len(p.parts) - i >= 2 and candidate.parent.is_dir():
+                self.remapped.append((str(path), self.rel(candidate.resolve())))
+                return candidate.resolve()
+        return p
 
     def rel(self, p):
         try:
-            return str(p.relative_to(self.root))
+            return p.relative_to(self.root).as_posix()  # forward slashes for the model, on Windows too
         except ValueError:
             return str(p)
 
@@ -553,8 +847,14 @@ class Tools:
         self.full_reads.clear()
         self.repair_reads.clear()
         self.applied_edits.clear()
+        self.rewrite_warned.clear()
+        self.edit_misses.clear()
 
-    def read_file(self, path, offset=1, limit=None, budget=READ_BUDGET):
+    def read_file(self, path=None, offset=1, limit=None, budget=READ_BUDGET, symbol=None):
+        if symbol:
+            return self.read_symbol(path, str(symbol), budget)
+        if not path:
+            return "Error: give a path, or a symbol to read a function or class by name"
         p = self.resolve(path)
         if not p.is_file():
             return f"Error: {path} is not a file"
@@ -591,6 +891,10 @@ class Tools:
             text += f"\n... showing lines {offset}-{end} of {len(lines)}."
             if limit is None or end < stop:
                 text += f" If needed, continue with offset={end + 1}."
+            rest = [sym for sym in file_symbols(p) if sym[3] > end or sym[2] < offset]
+            if rest:
+                text += ("\nOther definitions in this file (read one with symbol=\"Name\", or by line range):\n"
+                         + clip_output(outline_text(rest, 80), 2500))
         if repeated:
             text = (f"File unchanged since your earlier read; repeating lines {offset}-{end} of "
                     f"{self.rel(p)}:\n{text}")
@@ -621,6 +925,67 @@ class Tools:
             parts.append(f"Not read (output limit reached): {paths[:160]}. Read them in another call.")
         return "\n\n".join(parts)
 
+    def example_file(self):
+        files = self.source_files(limit=50)
+        return self.rel(files[0]) if files else "README.md"
+
+    def source_files(self, base=None, limit=4000):
+        """Project source files, skipping ignored and hidden directories."""
+        return [f for f in islice((f for f in self._walk(base or self.root) if f.suffix in SOURCE_SUFFIXES), limit)]
+
+    def read_symbol(self, path, symbol, budget=READ_BUDGET):
+        """The source of a function, class or method by name, in one file or anywhere in the project."""
+        base = self.resolve(path) if path else self.root
+        if path:
+            denied = self.outside_denied("read_file", base)
+            if denied:
+                return denied
+        if base.is_file():
+            files = [base]
+        elif base.is_dir():
+            files = self.source_files(base)
+        else:
+            return f"Error: {path} does not exist"
+        hits = [(f, sym) for f in files for sym in match_symbol(file_symbols(f), symbol)]
+        if not hits and base.is_file() and base.stat().st_size <= READ_BUDGET:
+            # Not code with definitions (package.json, a test of calls), or the name is wrong: the file is small,
+            # so give the model all of it rather than an error.
+            return f"No definition named {symbol} in {self.rel(base)}; here is the whole file.\n" + self.read_file(path)
+        if not hits:
+            where = self.rel(base) if path else "the project"
+            outline = outline_text(file_symbols(base), 60) if base.is_file() else ""
+            return (f"Error: no definition named {symbol} in {where}. Use search to find it."
+                    + (f"\nDefinitions in {self.rel(base)}:\n{outline}" if outline else ""))
+        parts, used = [], 0
+        for f, (name, kind, start, end) in hits:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            body = "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(start, min(end, len(lines)) + 1))
+            part = f"{self.rel(f)} lines {start}-{end} of {len(lines)} ({kind} {name}):\n{body}"
+            if parts and used + len(part) > budget:
+                rest = [f"{self.rel(g)}:{sym[2]} ({sym[1]} {sym[0]})" for g, sym in hits[len(parts):]]
+                parts.append("Also defined at: " + ", ".join(rest[:20]))
+                break
+            if len(part) > budget:
+                cut = part.rfind("\n", 0, budget)
+                part = part[:cut] + (f"\n... cut at the output limit; continue with read_file path={self.rel(f)} "
+                                     f"offset={start + part[:cut].count(chr(10))}")
+            parts.append(part)
+            used += len(part)
+        return "\n\n".join(parts)
+
+    def rewrite_refusal(self, path, old, new):
+        """Refuse, once, a whole-file write that would delete most of an existing file's definitions."""
+        lost = lost_definitions(path, old, new)
+        key = (path, sha256(new.encode()).digest())
+        if not lost or key in self.rewrite_warned:
+            return None
+        self.rewrite_warned.add(key)
+        old_count, new_count = len(old.splitlines()), len(new.splitlines())
+        return (f"Error: not written. This would replace all of {self.rel(path)} ({old_count} lines) with "
+                f"{new_count} lines and delete {', '.join(lost[:8])}{' and more' if len(lost) > 8 else ''}. "
+                "To add or change part of a file, use edit_file with old_string and new_string. To really replace "
+                "the whole file, send the same complete content again.")
+
     def replacement_hint(self, path, source):
         if not self.in_project(path) or len(source) > READ_BUDGET // 2:
             return " Read the relevant lines and retry with exact text."
@@ -637,11 +1002,22 @@ class Tools:
         self.repair_reads[path] = fingerprint
         return hint + f"\n\nCurrent full file {self.rel(path)}:\n{text}"
 
+    def show_whole(self, path, source):
+        """The file's text for the model, counted as a full read so a rewrite based on it is accepted."""
+        if not self.in_project(path) or len(source) > READ_BUDGET // 2:
+            return None
+        try:
+            text = source.decode()
+        except UnicodeDecodeError:
+            return None
+        self.full_reads[path] = sha256(source).digest()
+        return text
+
     def apply_files(self, files):
         """Preview and apply a set of whole-file edits against the source the model saw."""
         if not isinstance(files, list) or not 1 <= len(files) <= 12:
             return "Error: provide 1–12 files in one batch."
-        changes = {}
+        changes, unread = {}, []
         for item in files:
             if (not isinstance(item, dict) or set(item) != {"path", "content"}
                     or not all(isinstance(value, str) for value in item.values())):
@@ -650,20 +1026,43 @@ class Tools:
             if not self.in_project(path) or path in changes or (path.exists() and not path.is_file()):
                 return f"Error: expected a unique project file, got {item['path']}."
             old = path.read_bytes() if path.exists() else None
-            if old is not None:
-                fingerprint = sha256(old).digest()
-                if self.full_reads.get(path) != fingerprint:
-                    return (f"Error: no current full read of {self.rel(path)}. No files changed."
-                            + self.replacement_hint(path, old))
+            if old is not None and looks_like_patch(item["content"]):
+                # A diff instead of the file's content: apply it rather than replace the file with it.
+                current = old.decode(errors="replace").replace("\r\n", "\n")
+                hunks = [h for _, _, hs in parse_patch(item["content"], item["path"]) for h in hs]
+                patched, problem = apply_hunks(current, hunks)
+                if problem:
+                    return (f"Error: the content for {self.rel(path)} is a diff, and {problem}. No files changed. "
+                            "Send the complete new file content, or use edit_file.")
+                changes[path] = (old, keep_line_endings(patched, old).encode())
+                continue
+            if old is not None and self.full_reads.get(path) != sha256(old).digest():
+                unread.append((path, old))
             changes[path] = (old, keep_line_endings(item["content"], old).encode())
+        if unread:
+            # Whole-file content is only safe against a version the model has seen; show every file it hasn't.
+            names = ", ".join(self.rel(path) for path, _ in unread)
+            shown = "".join(f"\n\nCurrent full file {self.rel(path)}:\n{text}" if text is not None
+                            else f"\n\n{self.rel(path)} is too large to show here; read it with read_file."
+                            for path, text in ((path, self.show_whole(path, old)) for path, old in unread))
+            return (f"Error: no files changed. You haven't read the whole of {names} since the last change, and "
+                    "replacing a whole file you haven't seen loses code. For small changes use edit_file. "
+                    "Otherwise send the batch again, with content based on the current files." + shown)
         changes = {path: pair for path, pair in changes.items() if pair[0] != pair[1]}
         if not changes:
             return "No changes: the batch matches the current files."
+        for path, (old, new) in changes.items():
+            refusal = old is not None and self.rewrite_refusal(path, old.decode(errors="replace"),
+                                                               new.decode(errors="replace"))
+            if refusal:
+                return refusal + " No files changed."
         paths = ", ".join(self.rel(path) for path in changes)
         for path, (old, new) in changes.items():
             print_diff((old or b"").decode(errors="replace"), new.decode(), self.rel(path))
         if not self.confirm("apply_files", paths, safe=True):
             return "User denied the batch."
+        before = {path: old is not None and syntax_error(path, old.decode(errors="replace"))
+                  for path, (old, _) in changes.items()}
 
         # Prepare each replacement and its backup alongside the target before applying any changes.
         with ExitStack() as stack:
@@ -699,22 +1098,30 @@ class Tools:
                         remaining.append(self.rel(path))
                 suffix = f" Review these files manually: {', '.join(remaining)}." if remaining else " No file content changed."
                 return f"Error: batch failed: {error}.{suffix}"
-        for path in changes:
+        warnings = ""
+        for path, (old, new) in changes.items():
             self.applied_edits.pop(path, None)
             self.full_reads.pop(path, None)
-        return f"Applied {len(changes)} files: {paths}. Verify the diff and remaining requirements."
+            warnings += self.parse_warning(path, new.decode(errors="replace"), before[path])
+        return f"Applied {len(changes)} files: {paths}. Verify the diff and remaining requirements." + warnings
 
     def write_file(self, path, content):
         p = self.resolve(path)
         data = p.read_bytes() if p.is_file() else None
+        if data is not None and looks_like_patch(content):
+            return self.apply_patch(content, path)  # writing the diff itself would destroy the file
         content = keep_line_endings(content, data)
+        refusal = data is not None and self.rewrite_refusal(p, data.decode(errors="replace"), content)
+        if refusal:
+            return refusal
         print_diff((data or b"").decode(errors="replace"), content, self.rel(p))
         if not self.confirm("write_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the write."
+        before = syntax_error(p, data.decode(errors="replace")) if data is not None else None
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(content.encode())
         self.applied_edits.pop(p, None)
-        return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}"
+        return f"Wrote {len(content.splitlines())} lines to {self.rel(p)}" + self.parse_warning(p, content, before)
 
     def edit_file(self, path, old_string, new_string, replace_all=False):
         p = self.resolve(path)
@@ -736,6 +1143,17 @@ class Tools:
         operation = (old_string, new_string, bool(replace_all))
         next_step = "Continue with any remaining changes, then use diff to verify."
         count = text.count(old_string)
+        unprefixed = strip_read_prefixes(old_string) if count == 0 else None
+        if unprefixed is not None and unprefixed and text.count(unprefixed):
+            # Copied with read_file's line numbers; take them off both sides.
+            old_string, count = unprefixed, text.count(unprefixed)
+            new_string = strip_read_prefixes(new_string) if strip_read_prefixes(new_string) is not None else new_string
+        fuzzy = fuzzy_replace(text, old_string, new_string) if count == 0 and not replace_all else None
+        if fuzzy:
+            new, line, how = fuzzy
+            return self._write_edit(p, text, new, windows, operation,
+                                    f"Edited {self.rel(p)} on line {line} (old_string matched after adjusting {how}). "
+                                    f"{next_step}")
         if count == 0:
             applied = self.applied_edits.get(p)
             if applied and applied[0] == operation and applied[1] == sha256(text.encode()).digest():
@@ -744,23 +1162,116 @@ class Tools:
             if self.in_project(p) and old_string.startswith(" ") and len(old_string) <= 1000:
                 without_separator = re.sub(r"(?m)^ ", "", old_string)
                 if without_separator and text.count(without_separator) == 1:
-                    return ("Error: old_string not found. It matches once after removing the leading separator "
-                            "space from each line. Retry with this exact old_string and align new_string to it.\n"
-                            + json.dumps(without_separator, ensure_ascii=False))
+                    # The space after a read's `12|` prefix came along with the copied text; drop it from both.
+                    fixed_new = re.sub(r"(?m)^ ", "", new_string)
+                    new = text.replace(without_separator, fixed_new, 1)
+                    line = text[:text.index(without_separator)].count("\n") + 1
+                    return self._write_edit(p, text, new, windows, operation,
+                                            f"Edited {self.rel(p)} on line {line} (old_string matched after removing "
+                                            f"one leading space from each line). {next_step}")
+            self.edit_misses[p] = self.edit_misses.get(p, 0) + 1
+            near = closest_lines(text, old_string) if self.edit_misses[p] == 1 else None
+            if near:
+                start, end = near
+                lines = text.split("\n")
+                shown = "\n".join(f"{i:5}| {lines[i - 1]}" for i in range(start, end + 1))
+                return (f"Error: old_string not found in {self.rel(p)}. The closest text is lines {start}-{end}:\n"
+                        f"{shown}\nRetry edit_file with old_string copied exactly from these lines, without the "
+                        "line numbers and the `| ` separator. No changes made.")
             return "Error: old_string not found." + self.replacement_hint(p, data)
         if count > 1 and not replace_all:
             return (f"Error: old_string appears {count} times. Include more surrounding lines to make it unique, "
                     "or use replace_all when all matches should change."
                     + self.replacement_hint(p, data))
         new = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
+        line = text.count("\n", 0, text.index(old_string)) + 1
+        where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
+        return self._write_edit(p, text, new, windows, operation, f"Edited {self.rel(p)} {where}. {next_step}")
+
+    def _write_edit(self, p, text, new, windows, operation, message):
         print_diff(text, new, self.rel(p))
         if not self.confirm("edit_file", self.rel(p), safe=self.in_project(p)):
             return "User denied the edit."
+        before = syntax_error(p, text)
         p.write_bytes((new.replace("\n", "\r\n") if windows else new).encode())
         self.applied_edits[p] = (operation, sha256(new.encode()).digest())
-        line = text.count("\n", 0, text.index(old_string)) + 1
-        where = f"on line {line}" if count == 1 else f"at {count} matches starting on line {line}"
-        return f"Edited {self.rel(p)} {where}. {next_step}"
+        return message + self.parse_warning(p, new, before) + self.removal_warning(p, text, new)
+
+    def removal_warning(self, p, old, new):
+        """A warning when a change deletes a definition that code still uses.
+
+        Small models asked to add a function often replace its neighbor instead, then can't get it back."""
+        removed = declared_names(old) - declared_names(new)
+        if not removed or len(removed) > 3:
+            return ""
+        notes = []
+        for name in sorted(removed):
+            word = re.compile(rf"\b{re.escape(name)}\b")
+            users = [self.rel(p)] if word.search(new) else []
+            for f in self.source_files(limit=2000):
+                if len(users) >= 3:
+                    break
+                try:
+                    if f != p and f.stat().st_size < 300_000 and word.search(f.read_text(errors="replace")):
+                        users.append(self.rel(f))
+                except OSError:
+                    pass
+            if users:
+                notes.append(f"{name} (still used in {', '.join(users)})")
+        if not notes:
+            return ""
+        return (f"\nWarning: this change deleted the definition of {'; '.join(notes)}. If you meant to add code "
+                "next to it rather than replace it, put the original back (diff shows the removed lines).")
+
+    def parse_warning(self, p, text, before):
+        """A warning for the model when a file that parsed before a change doesn't parse after it."""
+        if before:
+            return ""
+        error = syntax_error(p, text)
+        return (f"\nWarning: {self.rel(p)} no longer parses: {error}. Read the lines around it and fix this first."
+                if error else "")
+
+    def apply_patch(self, patch=None, path=None, input=None, diff=None):
+        """Apply a unified diff or *** Begin Patch style patch. Not offered to models as a tool, but models
+        trained on it call it anyway, or put a patch where file content belongs."""
+        patch = patch or input or diff or ""
+        files = parse_patch(patch, path)
+        if not files:
+            return ("Error: no file changes found in the patch. Use edit_file with old_string and new_string, "
+                    "or write_file with the complete content.")
+        changes = {}
+        for action, name, hunks in files:
+            p = self.resolve(name)
+            if not self.in_project(p):
+                return f"Error: {name} is outside the project. No files changed."
+            if action == "delete":
+                return "Error: deleting files with a patch isn't supported; use bash. No files changed."
+            if action == "add" or not p.exists():
+                if p.exists():
+                    return f"Error: {name} already exists. No files changed."
+                changes[p] = (None, "\n".join(new for _, new in hunks).rstrip("\n") + "\n")
+                continue
+            data = p.read_bytes()
+            text = data.decode(errors="replace").replace("\r\n", "\n")
+            new, problem = apply_hunks(text, hunks)
+            if problem:
+                return (f"Error: in {self.rel(p)}, {problem}. No files changed. Read the current lines and retry, "
+                        "or use edit_file.")
+            changes[p] = (data, keep_line_endings(new, data))
+        for p, (data, new) in changes.items():
+            print_diff((data or b"").decode(errors="replace"), new, self.rel(p))
+        names = ", ".join(self.rel(p) for p in changes)
+        if not self.confirm("apply_patch", names, safe=True):
+            return "User denied the patch."
+        warnings = ""
+        for p, (data, new) in changes.items():
+            before = data is not None and syntax_error(p, data.decode(errors="replace"))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(new.encode())
+            self.applied_edits.pop(p, None)
+            self.full_reads.pop(p, None)
+            warnings += self.parse_warning(p, new, before)
+        return f"Patched {names}. Continue with any remaining changes, then use diff to verify." + warnings
 
     def list_dir(self, path="."):
         p = self.resolve(path)
@@ -792,10 +1303,11 @@ class Tools:
         return "\n".join(hits[:200]) + (f"\n... {len(hits)} matches total" if len(hits) > 200 else "") if hits else "No matches"
 
     def search(self, query, path=".", include=None, context=0, limit=20, literal=False):
+        note = ""
         try:
             rx = re.compile(re.escape(query) if literal else query)
-        except re.error as e:
-            return f"Error: bad regex: {e}. For literal text, use literal=true."
+        except re.error:
+            rx, note = re.compile(re.escape(query)), "(Not a valid regular expression, so searched for the literal text.)\n"
         context = max(0, min(5, int(context)))
         limit = max(1, min(150, int(limit)))
         base = self.resolve(path)
@@ -822,12 +1334,12 @@ class Tools:
                                      for i, text in enumerate(window, first) if text)
                             match += "\n" + "\n".join(lines)
                         if len(out) >= limit or used + len(match) + 1 > SEARCH_BUDGET:
-                            return "\n".join(out) + "\n... (truncated; narrow the query, path, or file filter)"
+                            return note + "\n".join(out) + "\n... (truncated; narrow the query, path, or file filter)"
                         out.append(match)
                         used += len(match) + 1
             except (UnicodeDecodeError, OSError):
                 continue
-        return "\n".join(out) or "No matches"
+        return note + ("\n".join(out) or "No matches")
 
     def diff(self, path="."):
         target = self.resolve(path)
@@ -950,22 +1462,104 @@ class Tools:
         return out
 
     def call(self, name, args, *, model=None):
+        name = TOOL_NAME_ALIASES.get(name, name)
         fn = getattr(self, name, None)
-        if name not in TOOL_NAMES or fn is None:
+        if name not in TOOL_NAMES + HIDDEN_TOOLS or fn is None:
             return f"Error: unknown tool {name}. Available: {', '.join(TOOL_NAMES)}"
         if not isinstance(args, dict):
             return "Error: arguments must be a JSON object"
+        args, ignored = normalize_args(name, args)
         if self.plan and not (name in READ_ONLY_TOOLS or (
                 name == "bash" and is_safe_command(str(args.get("command", "")), self.root, read_only=True))):
             return PLAN_REFUSAL
+        if not args and name in EMPTY_CALL_EXAMPLES:
+            return (f"Error: {name} was called with no arguments, so it did nothing. Call it again with them, "
+                    f"for example: {name}({EMPTY_CALL_EXAMPLES[name].format(file=self.example_file())})")
+        note = f"\n(Ignored unknown arguments: {', '.join(ignored)}.)" if ignored else ""
+        self.remapped = []
         try:
-            if name == "bash":
-                return self.bash(**args, model=model)
-            return fn(**args)
+            result = self.bash(**args, model=model) if name == "bash" else fn(**args)
+            remapped = "".join(f"\n(Note: {given} doesn't exist; used {used} in the project. Use paths relative "
+                               "to the project root.)" for given, used in dict(self.remapped).items())
+            return result + note + remapped
         except TypeError as e:
             return f"Error: bad arguments for {name}: {e}"
         except Exception as e:
             return f"Error: {type(e).__name__}: {e}"
+
+
+EMPTY_CALL_EXAMPLES = {  # tools that need arguments, with an example call shown when a model sends none
+    "read_file": '{{"path": "{file}"}}', "read_files": '{{"paths": ["{file}"]}}',
+    "edit_file": '{{"path": "{file}", "old_string": "exact text to replace", "new_string": "replacement"}}',
+    "write_file": '{{"path": "{file}", "content": "the whole new file"}}',
+    "search": '{{"query": "def main"}}', "glob": '{{"pattern": "**/*.py"}}', "bash": '{{"command": "ls"}}',
+    "apply_files": '{{"files": [{{"path": "{file}", "content": "the whole new file"}}]}}',
+}
+HIDDEN_TOOLS = ["apply_patch"]  # callable, but not offered in the tool list
+TOOL_NAME_ALIASES = {
+    "read": "read_file", "cat": "read_file", "open_file": "read_file", "view_file": "read_file", "view": "read_file",
+    "write": "write_file", "create_file": "write_file", "create": "write_file",
+    "edit": "edit_file", "str_replace": "edit_file", "replace": "edit_file", "replace_in_file": "edit_file",
+    "str_replace_editor": "edit_file", "patch": "apply_patch", "apply_diff": "apply_patch",
+    "grep": "search", "rg": "search", "search_files": "search", "find": "glob", "find_files": "glob",
+    "ls": "list_dir", "list_files": "list_dir", "list_directory": "list_dir",
+    "shell": "bash", "run": "bash", "exec": "bash", "terminal": "bash", "run_command": "bash", "execute": "bash",
+    "fetch": "web_fetch", "git_diff": "diff",
+}
+ARG_ALIASES = {
+    "*": {"file_path": "path", "filepath": "path", "file": "path", "filename": "path", "file_name": "path"},
+    "read_file": {"start_line": "offset", "line_start": "offset", "start": "offset", "from_line": "offset",
+                  "line": "offset", "lines": "limit", "max_lines": "limit", "num_lines": "limit", "count": "limit",
+                  "name": "symbol", "function": "symbol", "symbol_name": "symbol", "class_name": "symbol"},
+    "read_files": {"files": "paths", "file_paths": "paths", "path": "paths", "filenames": "paths"},
+    "edit_file": {"old": "old_string", "old_str": "old_string", "old_text": "old_string", "search": "old_string",
+                  "find": "old_string", "original": "old_string", "new": "new_string", "new_str": "new_string",
+                  "new_text": "new_string", "replace": "new_string", "replacement": "new_string",
+                  "all": "replace_all", "replaceAll": "replace_all"},
+    "write_file": {"text": "content", "contents": "content", "data": "content", "code": "content",
+                   "new_content": "content", "file_content": "content"},
+    "search": {"pattern": "query", "regex": "query", "text": "query", "term": "query", "q": "query",
+               "glob": "include", "file_pattern": "include", "dir": "path", "directory": "path"},
+    "glob": {"glob": "pattern", "query": "pattern", "name": "pattern", "dir": "path", "directory": "path"},
+    "list_dir": {"dir": "path", "directory": "path", "folder": "path"},
+    "bash": {"cmd": "command", "script": "command", "shell": "command", "commands": "command"},
+    "web_fetch": {"link": "url", "href": "url", "uri": "url"},
+}
+END_ALIASES = ("end_line", "line_end", "end", "to_line", "last_line")
+
+
+def normalize_args(name, args):
+    """Map argument names models commonly use for a tool to its real ones (file_path -> path, cmd -> command,
+    start_line/end_line -> offset/limit), and drop arguments the tool doesn't take. Returns (args, dropped)."""
+    tool = next((t for t in TOOL_SCHEMAS if t["function"]["name"] == name), None)
+    if tool is None:
+        return args, []
+    known = set(tool["function"]["parameters"]["properties"])
+    aliases = {**ARG_ALIASES["*"], **ARG_ALIASES.get(name, {})}
+    out, dropped = {}, []
+    end = None
+    for key, value in args.items():
+        if key in known:
+            out[key] = value
+        elif name == "read_file" and key in END_ALIASES:
+            end = value
+        elif aliases.get(key) in known and aliases[key] not in args:
+            out[aliases[key]] = value
+        else:
+            dropped.append(key)
+    if end is not None and "limit" not in out:
+        try:
+            out["limit"] = max(1, int(end) - int(out.get("offset") or 1) + 1)
+        except (TypeError, ValueError):
+            dropped.append("end_line")
+    if name == "read_files" and isinstance(out.get("paths"), str):
+        out["paths"] = [out["paths"]]
+    if name == "bash" and isinstance(out.get("command"), list):
+        out["command"] = " && ".join(map(str, out["command"]))
+    for flag in ("replace_all", "literal"):
+        if isinstance(out.get(flag), str):
+            out[flag] = out[flag].strip().lower() in ("true", "1", "yes")
+    return out, dropped
 
 
 def schema(name, desc, props, required):
@@ -980,10 +1574,13 @@ SHELL_DESCRIPTION = SHELL_LABEL + (" (Git Bash on Windows: use Unix commands and
                                    else "")
 S = {"type": "string"}
 TOOL_SCHEMAS = [
-    schema("read_file", "Read numbered source lines. For a search hit, set offset and limit to read just "
-           "the relevant range. Use project-relative paths.",
-           {"path": S, "offset": {"type": "integer", "description": "1-based start line; defaults to 1"},
-            "limit": {"type": "integer", "description": "maximum lines; defaults to 80"}}, ["path"]),
+    schema("read_file", "Read numbered source lines. To read one function, method or class, give its name as "
+           "symbol (path is then optional). For a search hit, set offset and limit to read just the relevant range. "
+           "Use project-relative paths.",
+           {"path": S, "symbol": {"type": "string", "description": "function, method or class name, e.g. "
+                                  "'parse_args' or 'Router.dispatch'"},
+            "offset": {"type": "integer", "description": "1-based start line; defaults to 1"},
+            "limit": {"type": "integer", "description": "maximum lines; defaults to 80"}}, []),
     schema("read_files", "Read the first page of each known file in one call. Use search or read_file "
            "with a line range when looking for specific code.",
            {"paths": {"type": "array", "items": S}}, ["paths"]),
@@ -1022,6 +1619,11 @@ TOOL_SCHEMAS = [
            ["url"]),
 ]
 TOOL_NAMES = [t["function"]["name"] for t in TOOL_SCHEMAS]
+
+
+def is_tool(name):
+    """Whether a model's tool name is one localcode runs, counting common aliases (str_replace, grep, ...)."""
+    return isinstance(name, str) and TOOL_NAME_ALIASES.get(name, name) in TOOL_NAMES + HIDDEN_TOOLS
 DIRECT_TOOL_FORMAT = {"anyOf": [
     {
         "type": "object",
@@ -1045,8 +1647,143 @@ DIRECT_TOOL_NOTE = (
 )
 
 
-def repo_map(tools, request):
-    """Summarize source paths and declarations to help the model choose files to read."""
+# ---------------------------------------------------------------- symbols: outlines and reading by name
+
+DECLARATION = re.compile(
+    r"^(?P<indent>[ \t]*)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:public\s+|private\s+|protected\s+)?"
+    r"(?:static\s+)?(?:async\s+)?(?:abstract\s+)?"
+    r"(?P<kind>def|class|function\*?|func|fn|interface|struct|enum|trait|impl|type|module)\s+"
+    r"(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_$][\w$]*)")
+def declared_names(text):
+    return {m.group("name") for m in map(DECLARATION.match, text.splitlines()) if m}
+
+
+# const name = (...) => / function expressions, and JS/TS class methods: `  name(args) {`
+JS_BINDING = re.compile(r"^(?P<indent>[ \t]*)(?:export\s+)?(?:const|let|var)\s+(?P<name>[A-Za-z_$][\w$]*)\s*="
+                        r"\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)")
+JS_METHOD = re.compile(r"^(?P<indent>[ \t]+)(?:static\s+|async\s+|get\s+|set\s+)*(?P<name>[A-Za-z_$][\w$]*)\s*"
+                       r"\([^)]*\)\s*\{\s*$")
+NOT_METHODS = {"if", "for", "while", "switch", "catch", "return", "function", "with", "else"}
+_symbol_cache = {}
+
+
+def python_symbols(text):
+    import ast
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    out = []
+
+    def visit(node, prefix):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                start = min([child.lineno] + [d.lineno for d in child.decorator_list])
+                kind = "class" if isinstance(child, ast.ClassDef) else "def"
+                out.append((prefix + child.name, kind, start, child.end_lineno))
+                if kind == "class":
+                    visit(child, prefix + child.name + ".")
+    visit(tree, "")
+    return out
+
+
+def regex_symbols(text):
+    """Declarations in brace or indentation languages, each ending where its braces close (or, without
+    braces, before the next declaration at the same or a lower indentation)."""
+    lines = text.split("\n")
+    found = []
+    for i, line in enumerate(lines):
+        m = DECLARATION.match(line) or JS_BINDING.match(line)
+        kind = m.groupdict().get("kind") if m else None
+        if not m:
+            m = JS_METHOD.match(line)
+            if not m or m.group("name") in NOT_METHODS:
+                continue
+            kind = "method"
+        found.append([m.group("name"), (kind or "const").rstrip("*"), i + 1, len(m.group("indent").expandtabs(4))])
+    symbols, stack = [], []
+    def code(j):  # a line without strings and // comments, for counting braces
+        return re.sub(r"(\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`[^`]*`|//.*$)", "", lines[j])
+
+    for name, kind, start, indent in found:
+        # A body in braces opens within the first few lines (before a ';' ends a one-line declaration).
+        opened = False
+        for j in range(start - 1, min(len(lines), start + 5)):
+            if "{" in code(j):
+                opened = True
+                break
+            if ";" in code(j):
+                break
+        end = start
+        if opened:
+            depth, seen = 0, False
+            for j in range(start - 1, min(len(lines), start + 5000)):
+                text_j = code(j)
+                depth += text_j.count("{") - text_j.count("}")
+                seen = seen or "{" in text_j
+                end = j + 1
+                if seen and depth <= 0:
+                    break
+        else:
+            nxt = next((s for _, _, s, ind in found if s > start and ind <= indent), len(lines) + 1)
+            end = max(start, nxt - 1)
+            while end > start and not lines[end - 1].strip():
+                end -= 1
+        while stack and not (stack[-1][1] <= start <= stack[-1][2] and stack[-1][3] < indent):
+            stack.pop()
+        qual = ".".join([s[0] for s in stack] + [name])
+        symbols.append((qual, kind, start, end))
+        if kind in ("class", "interface", "struct", "impl", "trait", "module", "enum"):
+            stack.append((name, start, end, indent))
+    return symbols
+
+
+def file_symbols(path, text=None):
+    """[(qualified name, kind, first line, last line)] for a source file; cached by modification time."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return []
+    cached = _symbol_cache.get(path)
+    if text is None and cached and cached[0] == mtime:
+        return cached[1]
+    if path.suffix not in SOURCE_SUFFIXES:
+        return []
+    if text is None:
+        try:
+            if path.stat().st_size > 2_000_000:
+                return []
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+    symbols = (python_symbols(text) if path.suffix == ".py" else None)
+    if symbols is None:
+        symbols = regex_symbols(text)
+    _symbol_cache[path] = (mtime, symbols)
+    return symbols
+
+
+def outline_text(symbols, limit=60):
+    """A compact outline: one symbol per line with its line range, nested names indented."""
+    rows = [f"{'  ' * name.count('.')}{kind} {name.rsplit('.', 1)[-1]} ({start}-{end})"
+            for name, kind, start, end in symbols[:limit]]
+    if len(symbols) > limit:
+        rows.append(f"... {len(symbols) - limit} more")
+    return "\n".join(rows)
+
+
+def match_symbol(symbols, wanted):
+    """Symbols named wanted: an exact qualified name (Class.method), else the last part of the name."""
+    wanted = wanted.strip().removesuffix("()")
+    exact = [s for s in symbols if s[0] == wanted]
+    return exact or [s for s in symbols if s[0].rsplit(".", 1)[-1] == wanted.rsplit(".", 1)[-1]
+                     and (("." not in wanted) or s[0].endswith(wanted))]
+
+
+def repo_map(tools, request, budget=None):
+    """Source files with their top-level definitions and line numbers, most relevant to the request first.
+
+    Relevance: words and identifiers from the request found in a file's path or its definition names."""
     try:
         listing = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                                  cwd=tools.root, capture_output=True, timeout=3)
@@ -1054,43 +1791,95 @@ def repo_map(tools, request):
     except (OSError, subprocess.TimeoutExpired):
         paths = ()
     if not any(paths):
-        paths = (tools.rel(path) for path in islice(tools._walk(tools.root), 1200))
-    terms = set(re.findall(r"[a-z][a-z0-9]{3,}", request.lower()))
-    declarations = re.compile(r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:public\s+)?(?:async\s+)?"
-                              r"(?:def|func|fn|function|class|interface|type|const)\s+([\w$]+)")
-    imports = re.compile(r"(?:\bfrom\s*|\brequire\(\s*|\bimport\s*)['\"]([@.][^'\"\n]+)['\"]")
+        paths = (tools.rel(path) for path in islice(tools._walk(tools.root), 3000))
+    words = {w for w in re.findall(r"[a-z][a-z0-9]{3,}", request.lower())
+             if w not in {"this", "that", "with", "from", "have", "should", "file", "files", "code", "make",
+                          "when", "each", "into", "them", "then", "their", "there", "must", "only", "also"}}
+    identifiers = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*[_A-Z][A-Za-z0-9_]*|[a-z]+[A-Z]\w*", request))
 
-    def rank(name):
-        return len(terms.intersection(re.findall(r"[a-z][a-z0-9]{3,}", name.lower())))
+    def parts(name):  # "calc_total", "listProducts" -> {"calc", "total"}, {"list", "products"}
+        return {p.lower() for p in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", name) if len(p) >= 4}
 
     candidates = sorted({name for name in paths if Path(name).suffix in SOURCE_SUFFIXES
                          and not any(part.startswith(".") or part in IGNORED_DIRS for part in Path(name).parts)},
-                        key=lambda name: (-rank(name), name.count("/"), name))
+                        key=lambda name: (name.count("/"), name))
     entries = []
-    for name in candidates[:240]:
-        try:
-            path = tools.resolve(name)
-            if not tools.in_project(path) or not path.is_file():
-                continue
-            with path.open("rb") as source:
-                head = source.read(8192).decode(errors="replace")
-        except OSError:
+    for name in candidates[:600]:
+        path = tools.resolve(name)
+        if not tools.in_project(path) or not path.is_file():
             continue
-        symbols = list(dict.fromkeys(declarations.findall(head)))[:6]
-        dependencies = list(dict.fromkeys(imports.findall(head)))[:4]
-        row = name + (" | " + ", ".join(symbols) if symbols else "")
-        if dependencies:
-            row += " | imports " + ", ".join(dependencies)
-        entries.append((rank(name) * 2 + rank(" ".join(symbols + dependencies)), row[:350]))
+        symbols, score = [], 2 * len(words & parts(name.replace("/", " ")))
+        for sym in file_symbols(path):
+            short = sym[0].rsplit(".", 1)[-1]
+            hit = 3 * (short in identifiers or sym[0] in identifiers) + len(words & parts(short))
+            score += hit
+            if "." not in sym[0] or hit:  # top-level definitions, and methods that match the request
+                symbols.append(sym)
+        shown = symbols if score else symbols[:6]
+        row = name + (" | " + ", ".join(f"{n} {start}" for n, _, start, _ in shown[:12]) if shown else "")
+        if len(shown) > 12:
+            row += f", +{len(shown) - 12} more"
+        entries.append((score, row[:400]))
     entries.sort(key=lambda item: -item[0])
-    budget = min(REPO_MAP_BUDGET, NUM_CTX // 5)
+    budget = min(budget or REPO_MAP_BUDGET, NUM_CTX // 5)
     rows = []
     for _, row in entries:
         if len(row) + 1 > budget:
+            if budget > 200:
+                rows.append(f"... {len(entries) - len(rows)} more files")
             break
         rows.append(row)
         budget -= len(row) + 1
     return "\n".join(rows)
+
+
+def project_commands(root):
+    """Lines for the system prompt naming the Python command and the project's likely test command, so the model
+    doesn't spend steps on `python` or `pytest` where they don't exist."""
+    lines = []
+    python = "python3" if shutil.which("python3") else "python" if shutil.which("python") else None
+    try:
+        names = {e.name for e in root.iterdir()}
+    except OSError:
+        names = set()
+    test = None
+    if "package.json" in names:
+        try:
+            scripts = json.loads((root / "package.json").read_text(encoding="utf-8")).get("scripts", {})
+            test = "npm test" if "test" in scripts else None
+        except (OSError, ValueError, AttributeError):
+            pass
+    if test is None and "Cargo.toml" in names:
+        test = "cargo test"
+    if test is None and "go.mod" in names:
+        test = "go test ./..."
+    if test is None and python:
+        config = " ".join((root / n).read_text(encoding="utf-8", errors="replace")[:20000]
+                          for n in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini") if n in names)
+        has_tests = any(root.glob("test_*.py")) or any(root.glob("tests/test*.py")) or any(root.glob("test/test*.py"))
+        if "pytest" in config or ("conftest.py" in names and has_tests):
+            test = f"{python} -m pytest" if shutil.which("pytest") or _importable("pytest") else None
+        if test is None and has_tests:
+            test = f"{python} -m unittest"
+    if python:
+        lines.append(f"Python command: {python}" + (" (`python` isn't installed)" if python == "python3"
+                                                    and not shutil.which("python") else ""))
+    if test is None and "Makefile" in names:
+        try:
+            test = "make test" if re.search(r"(?m)^test:", (root / "Makefile").read_text(errors="replace")) else None
+        except OSError:
+            pass
+    if test:
+        lines.append(f"Likely test command: {test}")
+    return "\n".join(lines)
+
+
+def _importable(module):
+    import importlib.util
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def system_prompt(root):
@@ -1112,6 +1901,7 @@ def system_prompt(root):
 Working directory: {root}
 Platform: {sys.platform}
 Shell for the bash tool: {SHELL_DESCRIPTION}
+{project_commands(root)}
 
 Top-level files:
 {listing}
@@ -1120,7 +1910,7 @@ Rules:
 - Use tools to look at the code before changing it. Never guess file contents.
 - If the user asks you to confirm your understanding or plan first, look around if you need to, then reply with what you understood and what you will do, and wait for their go-ahead before changing anything. Do the same for large or unclear tasks.
 - Follow the user's instructions about how to work, including ones at the end of a long message.
-- Use project-relative paths. If you need to locate code, search for a distinctive symbol or error message first. Set context=3 to see nearby lines, or use the matching line number to read a narrow range with offset and limit.
+- Use project-relative paths. To read a function, method or class, use read_file with symbol (for example symbol="Catalog.search"); the repository map lists definitions with line numbers. To locate other code, search for a distinctive name or message; set context=3 to see nearby lines, or read a narrow range with offset and limit.
 - Use read_files to read the first page of several known files and diff to inspect Git changes.
 - Read every existing file before changing it, including layouts and shared wiring. For coordinated changes across short files, read_files together, then use apply_files with complete contents. Preserve unrelated behavior. For a small or localized change, use edit_file with an exact old_string copied without the line-number prefix.
 - If an edit fails and returns a Current full file, make the next edit with apply_files using that source.
@@ -1150,7 +1940,7 @@ def find_instructions(root):
 def instructions_status(path):
     if path:
         return green(f"✓ {path.name} found and ingested")
-    return dim("No project instructions · add AGENTS.md to guide your agent")
+    return dim("No project instructions · /init writes an AGENTS.md that guides every session here")
 
 
 # ---------------------------------------------------------------- model client
@@ -1159,10 +1949,42 @@ def instructions_status(path):
 def ollama(path, payload=None, stream=False):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(OLLAMA_HOST + path, data=data, headers={"Content-Type": "application/json"})
-    resp = urllib.request.urlopen(req, timeout=600)
+    try:
+        resp = urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(ollama_error(error)) from None
     if not stream:
         return json.loads(resp.read())
-    return (json.loads(line) for line in resp if line.strip())
+    return stream_lines(resp)
+
+
+def ollama_error(error):
+    """Ollama's own message for a failed request, with a hint when the model doesn't fit in memory."""
+    try:
+        message = json.loads(error.read()).get("error") or str(error)
+    except (ValueError, OSError, AttributeError):
+        message = str(error)
+    if re.search(r"out ?of ?memory|insufficient memory|OutOfMemory|requires more system memory|model requires .* but only", message, re.I):
+        message = (f"{message}\nThe model doesn't fit in this machine's memory at a {NUM_CTX}-token context. Pick a "
+                   f"smaller model (/model), or try a smaller context with LOCALCODE_NUM_CTX={NUM_CTX // 2}.")
+    return f"Ollama: {message}"
+
+
+def stream_lines(resp):
+    """JSON lines from a streamed response. Closing the generator early closes the connection, which makes
+    Ollama stop generating."""
+    with resp:
+        for line in resp:
+            if line.strip():
+                yield json.loads(line)
+
+
+def runaway(text, probe=120, window=4000, times=6):
+    """Whether generated text has fallen into a loop: its last few lines keep recurring at the end."""
+    if len(text) < window // 2:
+        return False
+    tail = text[-window:]
+    return tail.count(text[-probe:]) >= times
 
 
 XML_CALL_RE = re.compile(r"<function=([\w-]+)>(.*?)</function>", re.S)
@@ -1190,6 +2012,57 @@ def loads_lenient(text):
             raise error from None
 
 
+def close_json(text):
+    """Close the strings, arrays and objects a truncated JSON text left open, or None if it isn't JSON-shaped.
+    Models sometimes stop a long tool call one or two brackets early."""
+    stack, in_string, escaped = [], False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack or stack.pop() != ch:
+                return None
+    if not stack and not in_string:
+        return text
+    return text + ('"' if in_string else "") + "".join(reversed(stack))
+
+
+TOOL_PARSE_ERROR = re.compile(r"error parsing tool call: raw='(?P<raw>.*)', err=(?P<err>[^\n]*)$", re.S)
+
+
+def recover_tool_call(error):
+    """Ollama rejects a tool call whose arguments aren't valid JSON. Rebuild the call from the raw arguments in
+    its error when closing what was left open makes them parse and exactly one tool takes them."""
+    m = TOOL_PARSE_ERROR.search(error)
+    if not m:
+        return []
+    raw = m.group("raw").strip()
+    # Content in a JavaScript template literal (`...`) or Python triple quotes instead of a JSON string.
+    raw = re.sub(r'(:\s*)(`|"""|\'\'\')(.*?)\2(\s*[,}\]])', lambda g: g.group(1) + json.dumps(g.group(3)) + g.group(4),
+                 raw, flags=re.S)
+    fixed = close_json(raw)
+    if fixed is None:
+        return []
+    try:
+        obj = loads_lenient(fixed)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    if isinstance(obj.get("name"), str) and is_tool(obj["name"]) and isinstance(obj.get("arguments"), dict):
+        return [{"function": {"name": obj["name"], "arguments": obj["arguments"]}}]
+    return unnamed_tool_call(json.dumps(obj))
+
+
 def tool_arguments(name, args):
     """A tool call's arguments as a dict, or an error message for the model when they aren't valid JSON."""
     if not isinstance(args, str):
@@ -1209,8 +2082,9 @@ def parse_text_tool_calls(text):
     """
     calls = []
     for name, body in XML_CALL_RE.findall(text):
-        if name in TOOL_NAMES:
-            args = {k: (v if k in ("content", "old_string", "new_string", "command", "pattern", "path", "query", "include")
+        if is_tool(name):
+            args = {k: (v if k in ("content", "old_string", "new_string", "command", "pattern", "path", "query", "include",
+                                  "symbol")
                         else coerce(v))
                     for k, v in XML_PARAM_RE.findall(body)}
             calls.append({"function": {"name": name, "arguments": args}})
@@ -1226,14 +2100,29 @@ def parse_text_tool_calls(text):
             i = text.find("{", i + 1)
             continue
         i = text.find("{", end)
-        if isinstance(obj, dict) and obj.get("name") in TOOL_NAMES:
+        if isinstance(obj, dict) and is_tool(obj.get("name")):
             # Arguments that aren't valid JSON are kept as text, so the model hears why the call failed.
             calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
     if not calls:
         obj = bare_json_object(text)  # a whole reply with a trailing comma doesn't decode above
-        if obj and obj.get("name") in TOOL_NAMES:
+        if obj and is_tool(obj.get("name")):
             calls.append({"function": {"name": obj["name"], "arguments": obj.get("arguments", obj.get("parameters", {}))}})
     return calls or unnamed_tool_call(text)
+
+
+ANNOUNCE_PROMPT = ("You said what you're going to do but didn't call a tool, so nothing happened. Go ahead: "
+                   "make the tool call now. If that message was already your complete answer, repeat it.")
+ANNOUNCEMENT = re.compile(r"\b(I will|I'll|I am going to|I'm going to|Let me(?! know)|Let's|I need to|First,? I)\b[^.?!]*[.:]?\s*$",
+                          re.IGNORECASE)
+
+
+def announces_action(text):
+    """Whether a reply ends by announcing a next step ("I'll start by reading the tests.") rather than answering."""
+    text = text.strip()
+    if not text or len(text) > 800 or text.endswith("?") or "```" in text:
+        return False
+    last = re.split(r"(?<=[.!?:])\s+", text)[-1]
+    return bool(ANNOUNCEMENT.search(last))
 
 
 def bare_json_object(text):
@@ -1268,9 +2157,20 @@ KEEP_REQUESTS = 2  # most recent completed requests kept intact when they fit
 KEEP_EXCHANGES = 2  # most recent tool exchanges of the active request, never shortened
 RECAP_BUDGET = 4000  # chars of recap for all compacted requests
 SHORTEN_FIRST = {"bash", "search", "diff", "glob", "list_dir", "web_fetch"}
-CHANGING_TOOLS = ("write_file", "edit_file", "apply_files")
+CHANGING_TOOLS = ("write_file", "edit_file", "apply_files", "apply_patch")
+CHANGED = ("Wrote ", "Edited ", "Applied ", "Patched ")  # how a successful change result starts
 EARLIER_CONTEXT = ("Earlier conversation context. localcode recapped these finished requests to save space; "
                    "the files may have changed since, so read them again before relying on details.\n")
+
+
+def with_context(message):
+    """A user message as sent to the model: localcode's context for the request (the repository map) first,
+    then the user's own words."""
+    if "context" not in message:
+        return message
+    sent = {k: v for k, v in message.items() if k != "context"}
+    sent["content"] = f"{message['context']}\n\n---\n\n{message['content']}"
+    return sent
 
 
 class ContextTooLarge(Exception):
@@ -1320,11 +2220,15 @@ def tool_exchanges(messages):
 
 
 def call_paths(name, args):
+    args, _ = normalize_args(name, args)
     if name == "read_files":
         paths = args.get("paths", [])
         return [paths] if isinstance(paths, str) else [p for p in paths if isinstance(p, str)]
     if name == "apply_files":
         return [f.get("path") for f in args.get("files", []) if isinstance(f, dict) and isinstance(f.get("path"), str)]
+    if name == "apply_patch":
+        text = next((args[k] for k in ("patch", "input", "diff") if isinstance(args.get(k), str)), "")
+        return [path for _, path, _ in parse_patch(text, args.get("path"))]
     return [args["path"]] if isinstance(args.get("path"), str) else []
 
 
@@ -1340,7 +2244,7 @@ def recap_request(segment):
     for _, results in tool_exchanges(segment):
         for index, name, args in results:
             content = segment[index].get("content", "")
-            if name in CHANGING_TOOLS and content.split(":\n", 1)[-1].startswith(("Wrote ", "Edited ", "Applied ")):
+            if name in CHANGING_TOOLS and content.split(":\n", 1)[-1].startswith(CHANGED):
                 changed += [p for p in call_paths(name, args) if p not in changed]
     line = f"- Request: {excerpt(asked, 300)}\n  Outcome: {outcome}"
     if changed:
@@ -1373,11 +2277,11 @@ class Agent:
         self.checks = checks
         self.stop_on_pass = stop_on_pass
         self.show_stats = True
+        self.placement_checked = None  # the model whose GPU/CPU placement was last checked
         self.reset()
 
     def reset(self):
         self.last_thinking, self.planned = "", False
-        self.request_context = ""
         prompt, self.instructions = system_prompt(self.tools.root)
         self.messages = [{"role": "system", "content": prompt}]
         self.tools.forget()
@@ -1385,6 +2289,11 @@ class Agent:
         self.edited = False
         self.request_starts = []  # the user message that starts each request, for compaction
         self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
+
+    def reset_instructions(self):
+        """Rebuild the system prompt (after AGENTS.md changed) without clearing the conversation."""
+        prompt, self.instructions = system_prompt(self.tools.root)
+        self.messages[0] = {"role": "system", "content": prompt}
 
     def compact(self, messages, extra=0):
         """Shrink the request toward COMPACT_TO of the context window once it passes COMPACT_AT.
@@ -1474,8 +2383,6 @@ class Agent:
         if constrain:
             retry_prompt = f"{retry_prompt} {DIRECT_TOOL_NOTE}" if retry_prompt else DIRECT_TOOL_NOTE
         messages = self.messages
-        if self.request_context:
-            messages = [{**messages[0], "content": messages[0]["content"] + self.request_context}, *messages[1:]]
         if retry_prompt:
             messages = messages + [{"role": "user", "content": retry_prompt}]
         extra = len(json.dumps(TOOL_SCHEMAS)) + (len(json.dumps(DIRECT_TOOL_FORMAT)) if constrain else 0) + 200
@@ -1485,8 +2392,9 @@ class Agent:
                 + ([f"shortened {shortened} older tool result" + ("s" if shortened > 1 else "")] if shortened else [])
             print(dim(f"  └ compacted history to fit the context: {' and '.join(parts)}"))
         self.compaction = (recapped, shortened)
+        messages = [with_context(m) for m in messages]
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
-                   "stream": True, "options": {"num_ctx": NUM_CTX}}
+                   "stream": True, "options": {"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT}}
         if self.think and not self.direct_tools:
             payload["think"] = think_value(self.think)
         if self.direct_tools:
@@ -1495,16 +2403,38 @@ class Agent:
         if constrain:
             payload["format"] = DIRECT_TOOL_FORMAT
         tool_calls = []
+        self.call_error = None
         buffered = []
         printer = StreamPrinter()
         stats = {}
         spinner = Spinner()
         think_start, thinking = None, ""
+        self.cut_off = None
+        chunks = ollama("/api/chat", payload, stream=True)
+        generated, checked = 0, 0
         try:
-            for chunk in ollama("/api/chat", payload, stream=True):
+            for chunk in chunks:
                 if "error" in chunk:
-                    raise RuntimeError(chunk["error"])
+                    if "error parsing tool call" not in str(chunk["error"]):
+                        raise RuntimeError(chunk["error"])
+                    # The model sent a tool call Ollama couldn't parse; repair it, or ask for it again.
+                    recovered = recover_tool_call(str(chunk["error"]))
+                    trace("bad_tool_call", error=str(chunk["error"]), recovered=bool(recovered))
+                    if recovered:
+                        print(dim("  └ repaired a tool call with unbalanced JSON"))
+                        tool_calls.extend(recovered)
+                    else:
+                        reason = TOOL_PARSE_ERROR.search(str(chunk["error"]))
+                        self.call_error = reason.group("err") if reason else str(chunk["error"])[-200:]
+                    break
                 msg = chunk.get("message", {})
+                generated += len(msg.get("thinking") or "") + len(msg.get("content") or "")
+                if generated - checked > 400:
+                    checked = generated
+                    if runaway(thinking + (msg.get("thinking") or "")) or runaway(
+                            "".join(buffered) if constrain or hold_reply else printer.text):
+                        self.cut_off = "repeating"
+                        break
                 if msg.get("thinking"):
                     thinking += msg["thinking"]
                     # Reasoning models think before answering: keep the spinner going and collapse it to one line.
@@ -1528,8 +2458,12 @@ class Agent:
                 tool_calls.extend(msg.get("tool_calls") or [])
                 if chunk.get("done"):
                     stats = chunk
+                    if chunk.get("done_reason") == "length":
+                        self.cut_off = "length"
         finally:
             spinner.stop()
+            if hasattr(chunks, "close"):
+                chunks.close()
         content = "".join(buffered) if constrain or hold_reply else printer.text
         self.last_thinking = thinking
         native = bool(tool_calls)
@@ -1556,6 +2490,20 @@ class Agent:
         printer.finish(show_held=native or not tool_calls)
         if printer.needs_newline:
             print()
+        trace("turn", model=self.model, prompt_tokens=stats.get("prompt_eval_count"),
+              eval_tokens=stats.get("eval_count"), eval_secs=round(stats.get("eval_duration", 0) / 1e9, 2),
+              prompt_secs=round(stats.get("prompt_eval_duration", 0) / 1e9, 2), thinking_chars=len(thinking),
+              content=content, native=native, retry=bool(retry_prompt), constrained=constrain,
+              calls=[c.get("function", {}).get("name") for c in tool_calls])
+        if stats.get("eval_count") and self.placement_checked != self.model:
+            self.placement_checked = self.model
+            share = gpu_share(self.model)
+            if share is not None and share < 0.98 and self.model != recommended_model()[0]:
+                where = "entirely on the CPU" if share < 0.02 else f"{100 - round(share * 100)}% on the CPU"
+                print(yellow(f"  ! {self.model} doesn't fit in GPU memory and is running {where}, which is "
+                             "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "
+                                                           f"with LOCALCODE_NUM_CTX={NUM_CTX // 2}."))
+                trace("placement", gpu_share=round(share, 3))
         if stats.get("eval_count"):
             secs = stats.get("eval_duration", 1) / 1e9
             self.ctx_used = stats.get("prompt_eval_count", 0) + stats["eval_count"]
@@ -1617,17 +2565,29 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         self.request_starts.append(self.messages[-1])
         self.tools.request = user_input if request is None else request
+        trace("request", model=self.model, think=self.think, text=user_input)
         self.edited = False  # whether a file change succeeded in this request; /repair stops without one
         self.tools.full_reads.clear()
         self.tools.repair_reads.clear()
         self.tools.applied_edits.clear()
-        source_map = repo_map(self.tools, user_input)
-        self.request_context = ("\n\nRepository map (paths, symbols, and local imports). Read the relevant source "
-                                "files together before editing:\n" + source_map) if source_map else ""
+        self.tools.edit_misses.clear()
+        # The map goes with this request's message, not the system prompt: earlier messages then never change,
+        # so Ollama reuses its cache of the conversation instead of reading it all again for every request.
+        first = len(self.request_starts) == 1
+        source_map = repo_map(self.tools, user_input, budget=None if first else REPO_MAP_BUDGET // 3)
+        context = ("Repository map from localcode (source files with their definitions and line numbers, most "
+                   "relevant to this request first). Read a definition with read_file symbol=\"name\", or the "
+                   "files you will change, before editing:\n" + source_map) if source_map else ""
         if self.checks and not self.tools.plan:
-            self.request_context += ("\n\nThe user configured checks that localcode will run after your edits. "
-                                     "Inspect the actual diff and check the original requirements before finishing.")
+            context += ("\n\nThe user configured checks that localcode will run after your edits. "
+                        "Inspect the actual diff and check the original requirements before finishing.")
+        if context:
+            self.messages[-1]["context"] = context
         nudged = False
+        acted, announced = False, False  # any tool called in this request; asked once to act on a stated plan
+        bad_calls, cut_offs = 0, 0
+        ran_since_edit, verify_nudged, edited_source = False, False, False
+        versions, reverts = {}, {}  # file -> content digests after each change; file -> times changed back
         repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
         retry_prompt = None
         after_read = False
@@ -1642,10 +2602,29 @@ class Agent:
                 content, tool_calls, native = self.chat_once(retry_prompt, after_read, hold_reply=verify)
             except ContextTooLarge as error:
                 print(yellow(str(error)))
+                trace("end", status="context_too_large")
                 return False
+            if not tool_calls and getattr(self, "cut_off", None) and cut_offs < 2:
+                cut_offs += 1
+                why = ("it started repeating itself" if self.cut_off == "repeating"
+                       else f"it reached the {MAX_OUTPUT}-token limit for one reply")
+                print(dim(f"  └ stopped the reply because {why}; asking the model to continue"))
+                trace("cut_off", reason=self.cut_off)
+                retry_prompt = (f"Your last reply was stopped because {why}, and nothing was done. Don't think at "
+                                "length: make the next tool call now, or give a short final answer. Split large "
+                                "file changes into several smaller edit_file calls.")
+                continue
+            if not tool_calls and not content.strip() and self.call_error and bad_calls < 2:
+                bad_calls += 1
+                print(dim("  └ the model's tool call wasn't valid JSON; asking it to resend"))
+                retry_prompt = (f"Your last tool call could not be parsed: its arguments were not valid JSON "
+                                f"({self.call_error}). No tool ran. Send the call again as valid JSON. For a large "
+                                "change, prefer several edit_file calls with short old_string and new_string.")
+                continue
             if not tool_calls and not content.strip():
                 if retry_prompt:
                     print(yellow("Model returned an empty reply twice."))
+                    trace("end", status="empty_twice")
                     return False
                 print(dim("  └ model returned an empty reply; retrying"))
                 retry_prompt = ("Your previous reply was empty. Continue the original request. "
@@ -1661,6 +2640,23 @@ class Agent:
                     "Your last message was only JSON, with no tool name, so no tool ran. To use a tool, call it "
                     f"by name ({', '.join(TOOL_NAMES)}). Otherwise, reply to me in plain text.")})
                 continue
+            if not tool_calls and not acted and not announced and announces_action(content):
+                # Some models describe their first step ("I'll start by listing the files") and stop there.
+                announced = True
+                print(dim("  └ the model described a step without taking it; asking it to go ahead"))
+                self.messages.append({"role": "assistant", "content": content})
+                self.messages.append({"role": "user", "content": ANNOUNCE_PROMPT})
+                trace("announce_nudge")
+                continue
+            acted = acted or bool(tool_calls)
+            if (not tool_calls and edited_source and not ran_since_edit and not verify_nudged and not self.checks
+                    and not self.tools.plan and VERIFY_NUDGE):
+                verify_nudged = True
+                print(dim("  └ asking the model to check its changes before finishing"))
+                self.messages.append({"role": "assistant", "content": content})
+                self.messages.append({"role": "user", "content": VERIFY_PROMPT})
+                trace("verify_nudge")
+                continue
             if not tool_calls:
                 if verify:
                     failures = self.verify() if checked_failures is None else checked_failures
@@ -1675,42 +2671,80 @@ class Agent:
                         status = "Verification failed after the repair attempt. Changes are saved for review."
                         self.messages.append({"role": "assistant", "content": status})
                         print(yellow(status))
+                        trace("end", status="checks_failed")
                         return False
                     self.show_reply(content)
                 self.messages.append({"role": "assistant", "content": content})
+                trace("end", status="answered")
                 return
             self.messages.append({"role": "assistant", "content": content,
                                   **({"tool_calls": tool_calls} if native else {}),
                                   **({"thinking": self.last_thinking} if self.last_thinking else {})})
             after_read = False
             edited_this_turn = False
+            this_turn = set()
             for index, call in enumerate(tool_calls):
                 fn = call.get("function", {})
-                name = fn.get("name", "")
+                name = TOOL_NAME_ALIASES.get(fn.get("name", ""), fn.get("name", ""))
                 args, error = tool_arguments(name, fn.get("arguments", {}))
                 preview = ", ".join(f"{k}={json.dumps(v)[:60]}" for k, v in args.items()
                                     if k not in ("content", "old_string", "new_string", "files")) \
                     if isinstance(args, dict) else "invalid arguments"
                 print(cyan(f"● {name}") + dim(f"({preview})"))
                 signature = json.dumps([name, args], sort_keys=True, default=str)
-                repeats[signature] = repeats.get(signature, 0) + 1
+                duplicate = signature in this_turn and name in READ_ONLY_TOOLS
+                this_turn.add(signature)
+                if not duplicate:
+                    repeats[signature] = repeats.get(signature, 0) + 1
                 if looping:
                     result = REPEAT_STOP
+                elif duplicate:
+                    result = "Not run: this is the same call as one above in this message; see its result."
                 elif repeats[signature] >= REPEAT_LIMIT:
                     looping = warned
                     result = REPEAT_STOP if warned else REPEAT_NOTE.format(count=repeats[signature] - 1)
                     warned = True
                 else:
+                    if name in CHANGING_TOOLS and isinstance(args, dict):
+                        for path in call_paths(name, args):  # the version before this request's first change
+                            target = self.tools.resolve(path)
+                            if target not in versions and target.is_file():
+                                versions[target] = [sha256(target.read_bytes()).digest()]
                     try:
+                        started = time.monotonic()
                         result = error or str(self.tools.call(name, args, model=model))
+                        trace("tool", name=name, args=args if isinstance(args, dict) else str(fn.get("arguments")),
+                              result=result, secs=round(time.monotonic() - started, 2))
                     except KeyboardInterrupt:
                         # Answer this call and the rest, or the next request would carry unanswered tool calls.
                         for skipped in tool_calls[index:]:
                             self.add_tool_result(skipped.get("function", {}).get("name", ""),
                                                  "Interrupted: the user stopped this before it finished.", native)
                         raise
-                if name in CHANGING_TOOLS and result.startswith(("Wrote ", "Edited ", "Applied ")):
+                if name == "bash" and result.startswith("exit code"):
+                    ran_since_edit = True
+                if name in CHANGING_TOOLS and result.startswith(CHANGED):
+                    paths = call_paths(name, args) if isinstance(args, dict) else []
+                    if any(Path(path).suffix in SOURCE_SUFFIXES for path in paths):
+                        ran_since_edit, edited_source = False, True
                     repeats.clear()
+                    # An edit that puts a file back the way it was earlier in this request undoes the model's own
+                    # work; models can flip between two versions until they run out of steps.
+                    for path in paths:
+                        target = self.tools.resolve(path)
+                        try:
+                            digest = sha256(target.read_bytes()).digest()
+                        except OSError:
+                            continue
+                        history = versions.setdefault(target, [])
+                        if digest in history[:-1]:
+                            reverts[target] = reverts.get(target, 0) + 1
+                            looping = looping or reverts[target] >= 3
+                            result += (f"\nNote: this puts {path} back exactly as it was a few steps ago, undoing your "
+                                       "own change. Don't flip between the two versions: rerun the tests or the "
+                                       "command, read the error, and fix its cause.")
+                            trace("revert", path=path, count=reverts[target])
+                        history.append(digest)
                     warned = False
                     self.edited = True
                     edited_this_turn = True
@@ -1733,11 +2767,14 @@ class Agent:
                     status = "All configured checks passed. Stopped after verification."
                     self.messages.append({"role": "assistant", "content": status})
                     print(green(status))
+                    trace("end", status="checks_passed")
                     return
             if looping:
                 print(yellow("Stopped: the model kept repeating the same tool call."))
+                trace("end", status="looping")
                 return False
         print(yellow(f"Stopped after {MAX_STEPS} steps."))
+        trace("end", status="max_steps")
         if self.checks and changed and not self.tools.plan:
             print(yellow("Verification did not complete."))
         return False
@@ -1752,6 +2789,7 @@ COMMANDS = {
     "/copy": "copy the last reply to the clipboard",
     "/export": "save this conversation as Markdown: /export [path]",
     "/clear": "start a fresh conversation",
+    "/init": "have the model look around and write AGENTS.md, which every later session here reads",
     "/handoff": "have the model write handoff.md for another session to pick up from: /handoff [path]",
     "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
@@ -1806,6 +2844,42 @@ def model_details():
     return details
 
 
+
+
+def gpu_memory():
+    """(GB a model can use on the GPU, description), best effort: Apple silicon shares RAM with the GPU (macOS
+    lets the GPU wire about two thirds of it on smaller machines), NVIDIA cards report their own memory, and
+    anything else runs models on the CPU from RAM."""
+    try:
+        if sys.platform == "darwin":
+            ram = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+                                     timeout=5).stdout) / 2**30
+            arm = subprocess.run(["sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True,
+                                 timeout=5).stdout.strip() == "1"
+            if arm:
+                return ram * (0.67 if ram <= 36 else 0.75), f"{ram:.0f} GB unified memory"
+            return 0.0, f"{ram:.0f} GB RAM, no GPU Ollama can use"
+        if shutil.which("nvidia-smi"):
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            sizes = [int(x) / 1024 for x in out.split() if x.strip().isdigit()]
+            if sizes:
+                return max(sizes), f"{max(sizes):.0f} GB NVIDIA GPU"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 0.0, "no GPU found"
+
+
+def gpu_share(model):
+    """The share of a loaded model in GPU memory (0-1), or None when Ollama doesn't have it loaded."""
+    try:
+        for loaded in ollama("/api/ps").get("models", []):
+            if loaded.get("name") == model or loaded.get("model") == model:
+                size = loaded.get("size") or 0
+                return (loaded.get("size_vram", 0) / size) if size else None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return None
 
 
 def think_value(level):
@@ -1875,12 +2949,49 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
+# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
+# gemma4:26b is a mixture of experts (about 4B parameters active per token), so it stays fast even when part of it
+# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely.
+RECOMMENDED = [(14.5, DEFAULT_MODEL, 15), (0, "gemma4:12b-it-qat", 7)]
+
+
+def recommended_model():
+    """(model, download size in GB, why) for this machine's GPU memory."""
+    global _gpu
+    if _gpu is None:
+        _gpu = gpu_memory()
+    budget, description = _gpu
+    for need, model, size in RECOMMENDED:
+        if budget >= need:
+            return model, size, description
+    return RECOMMENDED[-1][1], RECOMMENDED[-1][2], description
+
+
+_gpu = None
+
+
+def fits_gpu(size_bytes):
+    """Whether a model of this size, plus room for the context (about 2 GB at 32k), fits in GPU memory; None if there's no GPU."""
+    global _gpu
+    if _gpu is None:
+        _gpu = gpu_memory()
+    budget = _gpu[0]
+    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 32768 <= budget
+
+
 def pick_model(current, chooser=pick):
     models = model_details()
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
+
+    def placement(m):
+        fits = fits_gpu(m["size"])
+        return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU")
+
+    best = recommended_model()[0]
     rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
             + ("  (current)" if m["name"] == current else "")
-            + ("  · native tools" if m["tools"] else "  · text fallback") for m in models]
+            + ("" if m["tools"] else "  · text fallback") + placement(m)
+            + ("  · recommended" if m["name"] == best else "") for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
              "Choose your Ollama model · type a name, size, or capability to filter")
@@ -2112,6 +3223,44 @@ def handoff(agent, path, run_agent):
         print(yellow(f"/handoff: the model didn't write {name}. Try again, or ask it to write the handoff directly."))
         return False
     print(green(f"✓ Wrote {name}.") + dim(" In a new session, ask the model to continue from it."))
+    return True
+
+
+INIT_PROMPT = """/init: write {path}, the instructions file localcode gives the model at the start of every session \
+in this project, so later sessions start out knowing the project. {existing}
+
+Look around first: list the top level, read the README and the build or package files (pyproject.toml, \
+package.json, Cargo.toml, go.mod, Makefile and the like), and look at a few central source files and tests. Find \
+the real commands; don't guess them. Then write {path} with write_file, in Markdown, with these sections:
+
+# <project name>
+One or two sentences on what the project is and does.
+## Commands
+How to install dependencies, run it, run the tests (and a single test), and lint or build, as exact commands.
+## Layout
+The main directories and files and what lives where, one line each.
+## Conventions
+Code style, patterns and rules the code follows that a newcomer would get wrong.
+
+Keep it under about 60 lines, and only include what you checked. When the file is written, reply with one sentence."""
+
+
+def init_instructions(agent, run_agent):
+    """/init: have the model explore the project and write AGENTS.md for future sessions."""
+    if agent.tools.plan:
+        print(yellow("/init needs to write a file, and plan mode is on. /plan to turn it off, then try again."))
+        return False
+    target = agent.instructions or agent.tools.root / "AGENTS.md"
+    before = target.read_bytes() if target.is_file() else None
+    existing = (f"{target.name} already exists: read it, keep what is still true, and improve it."
+                if before is not None else "")
+    run_agent(INIT_PROMPT.format(path=target.name, existing=existing), request="/init")
+    after = target.read_bytes() if target.is_file() else None
+    if after is None or after == before:
+        print(yellow(f"/init: the model didn't write {target.name}. Try again, or ask it to write the file directly."))
+        return False
+    agent.reset_instructions()
+    print(green(f"✓ Wrote {target.name}.") + dim(" localcode reads it at the start of every session here."))
     return True
 
 
@@ -2652,6 +3801,9 @@ class Screen:
         return "  " + dim(" · ").join(parts)
 
     def hint_text(self):
+        if self.reading and getattr(self, "buf", None) and self.buf[0] == "!":
+            return "  " + yellow("! shell mode") + dim(f" · Enter runs this in {abbreviate(short_path(self.agent.tools.root), 30)}"
+                                                        " and shares the output with the model · delete the ! to leave")
         if self.offset:
             return "  " + cyan(f"↑ scrolled back {self.offset} lines") + dim(" · scroll down or PgDn to return")
         if self.agent.tools.plan:
@@ -2764,6 +3916,7 @@ class Screen:
             below = None
         self.draw_frame(save=False, below=below)
         rows, cursor_line = self.composer_rows()
+        shell = self.text().startswith("!")
         first_line = max(0, cursor_line - self.input_rows + 1)
         row = self.bottom + 2
         out = ""
@@ -2771,11 +3924,13 @@ class Screen:
             number = first_line + i
             start, end = rows[number] if number < len(rows) else (0, 0)
             line = cyan("❯ " if number == 0 else "· ") + self.text()[start:end]
+            if number == 0 and shell:  # ! mode: the ! takes the prompt's place, in the shell color
+                line = yellow(bold("! ")) + self.text()[start + 1:end]
             if not self.text():
                 line = cyan("❯ ") + dim(PLACEHOLDER)
             out += f"\033[{row + i};1H\033[2K" + self.fit(line)
         start, _ = rows[cursor_line]
-        cursor = min(self.w, 3 + visible_len(self.text()[start:self.pos]))
+        cursor = min(self.w, 3 + visible_len(self.text()[start:self.pos]) - (shell and start == 0 and self.pos > 0))
         self._w(out + f"\033[{row + cursor_line - first_line};{cursor}H")
         return items
 
@@ -2856,7 +4011,11 @@ class Screen:
             if self.gap:
                 print()
             lines = result.strip().split("\n")
-            print(cyan("❯ ") + bold(lines[0]))
+            if lines[0].startswith("!"):
+                print(yellow(bold("! ")) + bold(lines[0][1:].strip()))
+                lines[0] = ""
+            else:
+                print(cyan("❯ ") + bold(lines[0]))
             for extra in lines[1:]:
                 print("  " + bold(extra))
             self.gap = True
@@ -3260,11 +4419,15 @@ def main():
             sys.exit(1)
         installed = list_models()
     if not installed:
-        if not ask_yes(f"No models are installed yet. Download {DEFAULT_MODEL} (about 13 GB) now?"):
-            sys.exit(red("No models installed.") + f" Download one with `ollama pull {DEFAULT_MODEL}`.")
-        if not pull_model(DEFAULT_MODEL):
+        suggested, size, machine = recommended_model()
+        if not ask_yes(f"No models are installed yet. For this machine ({machine}) localcode recommends {suggested} "
+                       f"(about {size} GB). Download it now?"):
+            sys.exit(red("No models installed.") + f" Download one with `ollama pull {suggested}`.")
+        if not pull_model(suggested):
             sys.exit(1)
         installed = list_models()
+        if not args.model and not os.environ.get("LOCALCODE_MODEL") and not load_state().get("model"):
+            save_state(model=suggested)
     # -m flag, then LOCALCODE_MODEL, then the model picked last time, then the built-in default
     model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model") or DEFAULT_MODEL
     if model not in installed:
@@ -3288,8 +4451,12 @@ def main():
         agent.think = saved_thinking(model, options)
 
     if args.prompt:
-        if agent.run(" ".join(args.prompt)) is False:
-            sys.exit(1)
+        try:
+            if agent.run(" ".join(args.prompt)) is False:
+                sys.exit(1)
+        except (urllib.error.URLError, RuntimeError) as error:
+            trace("end", status="model_error", error=str(error)[:300])
+            sys.exit(red(f"Model error: {error}"))
         return
 
     screen = Screen(agent, plain=args.plain)
@@ -3384,6 +4551,13 @@ def main():
                             handoff(agent, rest.strip(), screen.run_agent)
                         except KeyboardInterrupt:
                             print(yellow("\nInterrupted. /handoff stopped."))
+                        except RuntimeError as e:
+                            print(red(f"Model error: {e}"))
+                    elif cmd == "/init":
+                        try:
+                            init_instructions(agent, screen.run_agent)
+                        except KeyboardInterrupt:
+                            print(yellow("\nInterrupted. /init stopped."))
                         except RuntimeError as e:
                             print(red(f"Model error: {e}"))
                     elif cmd == "/repair":

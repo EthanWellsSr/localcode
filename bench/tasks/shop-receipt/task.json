@@ -1,0 +1,6 @@
+{
+  "fixture": "shopkit",
+  "kind": "feature",
+  "prompt": "Add an API route GET /orders/<id>/receipt. It returns status 200 and a JSON-style dict: {\"id\": <order id>, \"lines\": [{\"sku\": ..., \"quantity\": ..., \"amount\": ...}, ...], \"total\": ...}. Each line's amount is the line amount and total is the order total (the same total the existing order endpoints use), both formatted with format_money in the store currency, like \"$22.00\". An unknown order id returns 404 like the other routes.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_receipt", "tests.test_catalog", "tests.test_api", "tests.test_pricing"]
+}

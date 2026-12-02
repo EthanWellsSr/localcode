@@ -1,0 +1,6 @@
+{
+  "fixture": "shopkit",
+  "kind": "debug",
+  "prompt": "Running `python3 -m shopkit.cli --config shop.json stock products.json` crashes with a TypeError, and `python3 -m shopkit.cli --config shop.json list products.json` crashes too. shop.json was written by our admin panel, which saves every value as a string. Fix shopkit so config files like this work, without editing shop.json.",
+  "grade": ["python3", "-m", "unittest", "tests.test_hidden_cli", "tests.test_catalog", "tests.test_api", "tests.test_pricing"]
+}

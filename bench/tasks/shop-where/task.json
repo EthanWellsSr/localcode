@@ -1,0 +1,7 @@
+{
+  "fixture": "shopkit",
+  "kind": "question",
+  "prompt": "Which function decides whether an order gets free shipping, and in which file is it defined? Answer with the file path and the function name. Don't change any files.",
+  "grade": ["python3", "_grade_answer.py"],
+  "solution_answer": "shopkit/services/pricing.py, calc_shipping"
+}
