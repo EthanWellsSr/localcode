@@ -1964,7 +1964,7 @@ def ollama_error(error):
         message = json.loads(error.read()).get("error") or str(error)
     except (ValueError, OSError, AttributeError):
         message = str(error)
-    if re.search(r"out ?of ?memory|insufficient memory|OutOfMemory|requires more system memory", message, re.I):
+    if re.search(r"out ?of ?memory|insufficient memory|OutOfMemory|requires more system memory|model requires .* but only", message, re.I):
         message = (f"{message}\nThe model doesn't fit in this machine's memory at a {NUM_CTX}-token context. Pick a "
                    f"smaller model (/model), or try a smaller context with LOCALCODE_NUM_CTX={NUM_CTX // 2}.")
     return f"Ollama: {message}"
