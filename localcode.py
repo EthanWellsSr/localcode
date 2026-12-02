@@ -53,6 +53,7 @@ if not OLLAMA_HOST.startswith("http"):
 DEFAULT_MODEL = "gpt-oss:20b"
 VERSION = "1.6.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
+MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
 MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
@@ -1928,7 +1929,24 @@ def ollama(path, payload=None, stream=False):
     resp = urllib.request.urlopen(req, timeout=600)
     if not stream:
         return json.loads(resp.read())
-    return (json.loads(line) for line in resp if line.strip())
+    return stream_lines(resp)
+
+
+def stream_lines(resp):
+    """JSON lines from a streamed response. Closing the generator early closes the connection, which makes
+    Ollama stop generating."""
+    with resp:
+        for line in resp:
+            if line.strip():
+                yield json.loads(line)
+
+
+def runaway(text, probe=120, window=4000, times=6):
+    """Whether generated text has fallen into a loop: its last few lines keep recurring at the end."""
+    if len(text) < window // 2:
+        return False
+    tail = text[-window:]
+    return tail.count(text[-probe:]) >= times
 
 
 XML_CALL_RE = re.compile(r"<function=([\w-]+)>(.*?)</function>", re.S)
@@ -2338,7 +2356,7 @@ class Agent:
         self.compaction = (recapped, shortened)
         messages = [with_context(m) for m in messages]
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
-                   "stream": True, "options": {"num_ctx": NUM_CTX}}
+                   "stream": True, "options": {"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT}}
         if self.think and not self.direct_tools:
             payload["think"] = think_value(self.think)
         if self.direct_tools:
@@ -2353,8 +2371,11 @@ class Agent:
         stats = {}
         spinner = Spinner()
         think_start, thinking = None, ""
+        self.cut_off = None
+        chunks = ollama("/api/chat", payload, stream=True)
+        generated, checked = 0, 0
         try:
-            for chunk in ollama("/api/chat", payload, stream=True):
+            for chunk in chunks:
                 if "error" in chunk:
                     if "error parsing tool call" not in str(chunk["error"]):
                         raise RuntimeError(chunk["error"])
@@ -2369,6 +2390,13 @@ class Agent:
                         self.call_error = reason.group("err") if reason else str(chunk["error"])[-200:]
                     break
                 msg = chunk.get("message", {})
+                generated += len(msg.get("thinking") or "") + len(msg.get("content") or "")
+                if generated - checked > 400:
+                    checked = generated
+                    if runaway(thinking + (msg.get("thinking") or "")) or runaway(
+                            "".join(buffered) if constrain or hold_reply else printer.text):
+                        self.cut_off = "repeating"
+                        break
                 if msg.get("thinking"):
                     thinking += msg["thinking"]
                     # Reasoning models think before answering: keep the spinner going and collapse it to one line.
@@ -2392,8 +2420,12 @@ class Agent:
                 tool_calls.extend(msg.get("tool_calls") or [])
                 if chunk.get("done"):
                     stats = chunk
+                    if chunk.get("done_reason") == "length":
+                        self.cut_off = "length"
         finally:
             spinner.stop()
+            if hasattr(chunks, "close"):
+                chunks.close()
         content = "".join(buffered) if constrain or hold_reply else printer.text
         self.last_thinking = thinking
         native = bool(tool_calls)
@@ -2515,7 +2547,7 @@ class Agent:
             self.messages[-1]["context"] = context
         nudged = False
         acted, announced = False, False  # any tool called in this request; asked once to act on a stated plan
-        bad_calls = 0
+        bad_calls, cut_offs = 0, 0
         ran_since_edit, verify_nudged, edited_source = False, False, False
         versions, reverts = {}, {}  # file -> content digests after each change; file -> times changed back
         repeats, warned, looping = {}, False, False  # tool call -> times made since files last changed
@@ -2534,6 +2566,16 @@ class Agent:
                 print(yellow(str(error)))
                 trace("end", status="context_too_large")
                 return False
+            if not tool_calls and getattr(self, "cut_off", None) and cut_offs < 2:
+                cut_offs += 1
+                why = ("it started repeating itself" if self.cut_off == "repeating"
+                       else f"it reached the {MAX_OUTPUT}-token limit for one reply")
+                print(dim(f"  └ stopped the reply because {why}; asking the model to continue"))
+                trace("cut_off", reason=self.cut_off)
+                retry_prompt = (f"Your last reply was stopped because {why}, and nothing was done. Don't think at "
+                                "length: make the next tool call now, or give a short final answer. Split large "
+                                "file changes into several smaller edit_file calls.")
+                continue
             if not tool_calls and not content.strip() and self.call_error and bad_calls < 2:
                 bad_calls += 1
                 print(dim("  └ the model's tool call wasn't valid JSON; asking it to resend"))

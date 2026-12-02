@@ -118,3 +118,23 @@ class FirstStepTest(AgentTest):
         results = [m["content"] for m in fake.payloads[1]["messages"] if m["role"] == "tool"]
         self.assertIn('read_file({"path": "shop.py"})', results[0])
         self.assertIn("same call as one above", results[1])
+
+
+class RunawayTest(AgentTest):
+    def test_detects_loops_but_not_ordinary_text(self):
+        self.assertTrue(localcode.runaway("intro\n" + "I should check the router again.\n" * 200))
+        prose = " ".join(f"line {i} says something different about item {i * 7}." for i in range(300))
+        self.assertFalse(localcode.runaway(prose))
+
+    def test_repeating_reply_is_stopped_and_retried(self):
+        loop = [{"message": {"thinking": "Wait, let me check the router once more. " * 3}}] * 200
+        class Looping(FakeOllama):
+            def __call__(self, path, payload=None, stream=False):
+                if path == "/api/chat" and not self.payloads:
+                    self.payloads.append(payload)
+                    return iter(loop)
+                return super().__call__(path, payload, stream)
+        fake = localcode.ollama = Looping(["The answer."])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "explain"))
+        self.assertIn("started repeating itself", fake.payloads[1]["messages"][-1]["content"])

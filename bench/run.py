@@ -136,7 +136,7 @@ def summarize_trace(path):
 def run_agent(harness, model, task, repo, run_dir, timeout, think, extra):
     trace = run_dir / "trace.jsonl"
     env = {**os.environ, "LOCALCODE_TRACE": str(trace), "XDG_CONFIG_HOME": str(run_dir / "config"),
-           "PYTHONDONTWRITEBYTECODE": "1"}
+           "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}  # unbuffered: a timed-out run keeps its output
     cmd = [sys.executable, str(harness / "localcode.py"), "-C", str(repo), "-m", model, "--yolo", "--plain", *extra]
     if think:
         cmd += ["--think", think]
