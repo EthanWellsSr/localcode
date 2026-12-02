@@ -1665,7 +1665,7 @@ def match_symbol(symbols, wanted):
                      and (("." not in wanted) or s[0].endswith(wanted))]
 
 
-def repo_map(tools, request):
+def repo_map(tools, request, budget=None):
     """Source files with their top-level definitions and line numbers, most relevant to the request first.
 
     Relevance: words and identifiers from the request found in a file's path or its definition names."""
@@ -1706,7 +1706,7 @@ def repo_map(tools, request):
             row += f", +{len(shown) - 12} more"
         entries.append((score, row[:400]))
     entries.sort(key=lambda item: -item[0])
-    budget = min(REPO_MAP_BUDGET, NUM_CTX // 5)
+    budget = min(budget or REPO_MAP_BUDGET, NUM_CTX // 5)
     rows = []
     for _, row in entries:
         if len(row) + 1 > budget:
@@ -1948,6 +1948,16 @@ EARLIER_CONTEXT = ("Earlier conversation context. localcode recapped these finis
                    "the files may have changed since, so read them again before relying on details.\n")
 
 
+def with_context(message):
+    """A user message as sent to the model: localcode's context for the request (the repository map) first,
+    then the user's own words."""
+    if "context" not in message:
+        return message
+    sent = {k: v for k, v in message.items() if k != "context"}
+    sent["content"] = f"{message['context']}\n\n---\n\n{message['content']}"
+    return sent
+
+
 class ContextTooLarge(Exception):
     pass
 
@@ -2057,7 +2067,6 @@ class Agent:
 
     def reset(self):
         self.last_thinking, self.planned = "", False
-        self.request_context = ""
         prompt, self.instructions = system_prompt(self.tools.root)
         self.messages = [{"role": "system", "content": prompt}]
         self.tools.forget()
@@ -2159,8 +2168,6 @@ class Agent:
         if constrain:
             retry_prompt = f"{retry_prompt} {DIRECT_TOOL_NOTE}" if retry_prompt else DIRECT_TOOL_NOTE
         messages = self.messages
-        if self.request_context:
-            messages = [{**messages[0], "content": messages[0]["content"] + self.request_context}, *messages[1:]]
         if retry_prompt:
             messages = messages + [{"role": "user", "content": retry_prompt}]
         extra = len(json.dumps(TOOL_SCHEMAS)) + (len(json.dumps(DIRECT_TOOL_FORMAT)) if constrain else 0) + 200
@@ -2170,6 +2177,7 @@ class Agent:
                 + ([f"shortened {shortened} older tool result" + ("s" if shortened > 1 else "")] if shortened else [])
             print(dim(f"  └ compacted history to fit the context: {' and '.join(parts)}"))
         self.compaction = (recapped, shortened)
+        messages = [with_context(m) for m in messages]
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX}}
         if self.think and not self.direct_tools:
@@ -2334,13 +2342,18 @@ class Agent:
         self.tools.repair_reads.clear()
         self.tools.applied_edits.clear()
         self.tools.edit_misses.clear()
-        source_map = repo_map(self.tools, user_input)
-        self.request_context = ("\n\nRepository map (source files with their definitions and line numbers, most "
-                                "relevant first). Read a definition with read_file symbol=\"name\", or the files "
-                                "you will change in full, before editing:\n" + source_map) if source_map else ""
+        # The map goes with this request's message, not the system prompt: earlier messages then never change,
+        # so Ollama reuses its cache of the conversation instead of reading it all again for every request.
+        first = len(self.request_starts) == 1
+        source_map = repo_map(self.tools, user_input, budget=None if first else REPO_MAP_BUDGET // 3)
+        context = ("Repository map from localcode (source files with their definitions and line numbers, most "
+                   "relevant to this request first). Read a definition with read_file symbol=\"name\", or the "
+                   "files you will change, before editing:\n" + source_map) if source_map else ""
         if self.checks and not self.tools.plan:
-            self.request_context += ("\n\nThe user configured checks that localcode will run after your edits. "
-                                     "Inspect the actual diff and check the original requirements before finishing.")
+            context += ("\n\nThe user configured checks that localcode will run after your edits. "
+                        "Inspect the actual diff and check the original requirements before finishing.")
+        if context:
+            self.messages[-1]["context"] = context
         nudged = False
         bad_calls = 0
         ran_since_edit, verify_nudged, edited_source = False, False, False
