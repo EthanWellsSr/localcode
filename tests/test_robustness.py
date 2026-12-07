@@ -83,6 +83,13 @@ class PatchToolsTest(unittest.TestCase):
         self.assertTrue(result.startswith("Applied 1 files"), result)
         self.assertTrue((self.root / "config.py").read_text().endswith("    return 5\n"))
 
+    def test_whole_file_content_with_read_line_numbers_is_cleaned(self):
+        numbered = "    1| def f():\n    2|     return 1\n"
+        self.assertTrue(self.tools.apply_files([{"path": "a.py", "content": numbered}]).startswith("Applied"))
+        self.assertEqual((self.root / "a.py").read_text(), "def f():\n    return 1\n")
+        self.assertTrue(self.tools.write_file("b.py", numbered).startswith("Wrote 2 lines"))
+        self.assertEqual((self.root / "b.py").read_text(), "def f():\n    return 1\n")
+
     def test_hidden_apply_patch_tool_and_alias(self):
         result = self.tools.call("apply_patch", {"input": CODEX_PATCH})
         self.assertTrue(result.startswith("Patched config.py"), result)

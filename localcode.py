@@ -323,6 +323,13 @@ def strip_read_prefixes(text):
     return "\n".join(READ_PREFIX.sub("", line, count=1) for line in lines)
 
 
+def without_read_prefixes(content):
+    """Whole-file content with read_file's line numbers taken off, when the model copied every line with them
+    (seen from gemma4:12b); otherwise the content unchanged."""
+    stripped = strip_read_prefixes(content)
+    return content if stripped is None else stripped
+
+
 def _indent(line):
     return line[:len(line) - len(line.lstrip())]
 
@@ -1038,7 +1045,7 @@ class Tools:
                 continue
             if old is not None and self.full_reads.get(path) != sha256(old).digest():
                 unread.append((path, old))
-            changes[path] = (old, keep_line_endings(item["content"], old).encode())
+            changes[path] = (old, keep_line_endings(without_read_prefixes(item["content"]), old).encode())
         if unread:
             # Whole-file content is only safe against a version the model has seen; show every file it hasn't.
             names = ", ".join(self.rel(path) for path, _ in unread)
@@ -1110,7 +1117,7 @@ class Tools:
         data = p.read_bytes() if p.is_file() else None
         if data is not None and looks_like_patch(content):
             return self.apply_patch(content, path)  # writing the diff itself would destroy the file
-        content = keep_line_endings(content, data)
+        content = keep_line_endings(without_read_prefixes(content), data)
         refusal = data is not None and self.rewrite_refusal(p, data.decode(errors="replace"), content)
         if refusal:
             return refusal
