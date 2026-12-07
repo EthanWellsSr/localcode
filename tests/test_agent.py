@@ -72,6 +72,15 @@ class AgentTest(unittest.TestCase):
         self.assertIsNone(self.run_agent(agent, "read shop.py"))
         self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
 
+    def test_other_tool_call_parser_errors_are_resent(self):
+        # Gemma 4's parser in Ollama reports malformed calls in its own words.
+        bad = {"error": "expected '{' in tool call"}
+        fake = localcode.ollama = FakeOllama([bad, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "read shop.py"))
+        self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
+        self.assertIn("expected '{' in tool call", fake.payloads[1]["messages"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

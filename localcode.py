@@ -2036,6 +2036,9 @@ def close_json(text):
     return text + ('"' if in_string else "") + "".join(reversed(stack))
 
 
+# Errors from Ollama's own tool-call parsers, such as "error parsing tool call: ..." or Gemma 4's "expected '{' in
+# tool call": the model wrote a malformed call, which is worth asking for again rather than ending the turn.
+TOOL_CALL_ERROR = re.compile(r"\btool call\b", re.I)
 TOOL_PARSE_ERROR = re.compile(r"error parsing tool call: raw='(?P<raw>.*)', err=(?P<err>[^\n]*)$", re.S)
 
 
@@ -2415,7 +2418,7 @@ class Agent:
         try:
             for chunk in chunks:
                 if "error" in chunk:
-                    if "error parsing tool call" not in str(chunk["error"]):
+                    if not TOOL_CALL_ERROR.search(str(chunk["error"])):
                         raise RuntimeError(chunk["error"])
                     # The model sent a tool call Ollama couldn't parse; repair it, or ask for it again.
                     recovered = recover_tool_call(str(chunk["error"]))
