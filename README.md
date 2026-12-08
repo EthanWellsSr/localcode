@@ -220,7 +220,16 @@ localcode -m <model> --direct-tools
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 
-The default is `gemma4:26b-a4b-it-qat` (`ollama pull gemma4:26b-a4b-it-qat`, about 15 GB). On a 24 GB M2 MacBook Air it passed every benchmark task twice (22/22), against 19/22 for `gpt-oss:20b`, the previous default. It's a mixture-of-experts model with about 4B parameters active per token, so it generates about 25 tok/s even though 40% of it runs on the CPU there. `gpt-oss:20b` finishes tasks faster and is a good second choice. With less than about 14 GB of GPU memory, localcode recommends `gemma4:12b-it-qat`. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
+The default is `gemma4:26b-a4b-it-qat` (`ollama pull gemma4:26b-a4b-it-qat`, about 15 GB). On a 24 GB M2 MacBook Air it passed every benchmark task twice (22/22), against 19/22 for `gpt-oss:20b`, the previous default. It's a mixture-of-experts model with about 4B parameters active per token, so it generates about 25 tok/s even though 40% of it runs on the CPU there. `gpt-oss:20b` finishes tasks faster and is a good second choice. On a 16 GB NVIDIA RTX 5060 Ti it passed 32 of 33 runs (every task three times) against 27/33 for `gpt-oss:20b`, and generates about 43 tok/s with 97% of it on the GPU; gpt-oss fits that card entirely, runs at about 80 tok/s and finishes tasks three times sooner (61 s against 201 s on average), so pick it in `/model` when speed matters more than the last few percent. With less than about 14 GB of GPU memory, localcode recommends `gemma4:12b-it-qat`. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
+
+On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes and processed
+prompts up to twice as fast in the benchmarks, with no change in pass rates. To turn it on, run
+`sudo systemctl edit ollama`, add these lines under `[Service]`, then `sudo systemctl restart ollama`:
+
+```ini
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+```
 
 ## Development
 

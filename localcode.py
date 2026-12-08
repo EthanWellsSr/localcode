@@ -2970,7 +2970,8 @@ def thinking_label(agent):
 
 # Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
 # gemma4:26b is a mixture of experts (about 4B parameters active per token), so it stays fast even when part of it
-# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely.
+# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely. On a 16 GB RTX
+# 5060 Ti it also passed the most tasks (32/33 against 27/33 for gpt-oss:20b, which is three times faster there).
 RECOMMENDED = [(14.5, DEFAULT_MODEL, 15), (0, "gemma4:12b-it-qat", 7)]
 
 

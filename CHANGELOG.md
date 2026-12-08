@@ -14,6 +14,9 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - The system prompt names the project's likely test command and says when only `python3` exists.
 - Warn when a model runs partly on the CPU; show Ollama's error message, with a hint when a model doesn't fit in memory.
 - Add `/init` to write an `AGENTS.md` for a project, and show a `!` prompt in shell mode.
+- Benchmarked on an NVIDIA RTX 5060 Ti 16 GB: `gemma4:26b-a4b-it-qat` stays the recommendation for 16 GB (32/33, against 27/33 for `gpt-oss:20b`, which is three times faster). The README explains Ollama's quantized context cache. See `bench/RESULTS.md`.
+- Malformed tool calls that Ollama rejects are asked for again or repaired instead of ending the task: Gemma 4's own parser errors, and words written before a call's arguments.
+- `write_file` and `apply_files` take off `read_file` line numbers copied into whole-file content.
 - Add unit tests, GitHub Actions on Linux, macOS and Windows, and `bench/` for benchmarking models on realistic tasks.
 
 ## v1.6.0 — 2026-11-30
