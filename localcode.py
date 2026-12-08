@@ -1997,6 +1997,7 @@ def runaway(text, probe=120, window=4000, times=6):
     return tail.count(text[-probe:]) >= times
 
 
+CALL_MARKUP_RE = re.compile(r"<\|tool_call>|<tool_call\|>|<\|tool_response>|<\|tool>|<channel\|>|<\|channel>")
 XML_CALL_RE = re.compile(r"<function=([\w-]+)>(.*?)</function>", re.S)
 XML_PARAM_RE = re.compile(r"<parameter=([\w-]+)>\n?(.*?)\n?</parameter>", re.S)
 
@@ -2505,6 +2506,11 @@ class Agent:
                     content = ""
             else:
                 tool_calls = parse_text_tool_calls(content)
+                if not tool_calls and CALL_MARKUP_RE.search(content):
+                    # Raw chat-template markup (Gemma 4's <|tool_response> and <channel|>) means the model tried to
+                    # call a tool and the call never parsed. It isn't an answer; ask for the call again.
+                    self.call_error = "the reply had raw tool-call markup instead of a tool call"
+                    content = ""
         if constrain:
             if tool_calls:
                 content, native = "", True

@@ -93,6 +93,15 @@ class AgentTest(unittest.TestCase):
         self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
         self.assertIn("expected '{' in tool call", fake.payloads[1]["messages"][-1]["content"])
 
+    def test_raw_tool_call_markup_is_not_an_answer(self):
+        # gemma4:26b once wrote its call as template text, which ended the task as if it were the answer.
+        leaked = "bash\npython3 -m shopkit.cli stock products.json\n<channel|><|tool_response>"
+        fake = localcode.ollama = FakeOllama([leaked, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "run the cli"))
+        self.assertEqual(len(fake.payloads), 2)
+        self.assertIn("raw tool-call markup", fake.payloads[1]["messages"][-1]["content"])
+
     def test_gemma_invalid_arguments_error_is_resent(self):
         bad = {"error": "invalid arguments in call to tool \"edit_file\": invalid character 'o' after object "
                         "key:value pair\nrepair failed to produce valid JSON arguments"}
