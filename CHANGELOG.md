@@ -14,9 +14,10 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - The system prompt names the project's likely test command and says when only `python3` exists.
 - Warn when a model runs partly on the CPU; show Ollama's error message, with a hint when a model doesn't fit in memory.
 - Add `/init` to write an `AGENTS.md` for a project, and show a `!` prompt in shell mode.
-- Benchmarked on an NVIDIA RTX 5060 Ti 16 GB: `gemma4:26b-a4b-it-qat` stays the recommendation for 16 GB (32/33, against 27/33 for `gpt-oss:20b`, which is three times faster). The README explains Ollama's quantized context cache. See `bench/RESULTS.md`.
+- Benchmarked on an NVIDIA RTX 5060 Ti 16 GB at a 64k context with every layer on the GPU: `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` passed 32/33 at 47 s a task, against 30/33 at 84 s for `gemma4:26b-a4b-it-qat` and 30/33 at 62 s for `gpt-oss:20b`. `LOCALCODE_NUM_GPU=999` puts every layer on the GPU, and localcode suggests it when a model is just short of fitting. The README explains Ollama's quantized context cache. See `bench/RESULTS.md`.
 - The default context is now 64k tokens (`LOCALCODE_NUM_CTX=65536`), up from 32k: on a 16 GB NVIDIA card gpt-oss:20b still runs entirely on the GPU and neither recommended model got slower. Set `LOCALCODE_NUM_CTX=32768` for the old size.
 - Malformed tool calls that Ollama rejects are asked for again or repaired instead of ending the task: Gemma 4's own parser errors, and words written before a call's arguments.
+- A reply that is raw tool-call markup Ollama didn't parse is asked for again instead of being taken as the answer.
 - `write_file` and `apply_files` take off `read_file` line numbers copied into whole-file content.
 - Add unit tests, GitHub Actions on Linux, macOS and Windows, and `bench/` for benchmarking models on realistic tasks.
 

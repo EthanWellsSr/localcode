@@ -8,14 +8,61 @@ Air (the sections after it). Each run is one localcode session on one task, grad
 ## RTX 5060 Ti 16 GB (Linux)
 
 Dell Precision T5610: two Xeon E5-2687W v2, 30 GB of DDR3, PCIe 3.0 (the card runs at x8), Ubuntu 26.04, NVIDIA
-driver 620, Ollama 0.40.21 with `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`, a 32k context and each
-model's default thinking level. The desktop also runs on this card (about 330 MiB).
+driver 620, Ollama 0.40.21 and each model's default thinking level.
 
-**`gemma4:26b-a4b-it-qat` stays the recommendation for 16 GB.** It passed 32 of 33 runs in the final round against
-27/33 for `gpt-oss:20b`. gpt-oss is about three times faster per task (61 s against 201 s) and fits the card
-entirely, so it's the choice when speed matters more than the last few percent.
+### Latest: 64k context, everything on the GPU
 
-### Final round: harness linux-v2, every task three times
+These runs use a 64k context, Ollama's default cache and `LOCALCODE_NUM_GPU=999`, so every layer is on the GPU. The
+display moved to a second card, which freed enough memory for gemma4:26b to fit entirely (15.8 GB).
+
+**`hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` is the best model found for 16 GB.** It passed 32 of 33 runs at
+47 s a task, against 30/33 at 84 s for gemma4:26b on the same harness. It uses about 11 GB at 64k and generates
+about 145 tok/s.
+
+Final round, harness linux-v5, every task three times:
+
+| model | pass | js-router | shop-backorder | shop-cli-crash | shop-env-override | shop-paging-bug | shop-receipt | shop-rename | shop-where | textstats-fix | todo-due | ttl-cache | avg s | tok/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| MiniCPM5-15B-A2.5B Q4_K_M | **32/33** | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 2/3 | **47** | 145 |
+| gemma4:26b-a4b-it-qat | 30/33 | 2/3 | 2/3 | 3/3 | 3/3 | 3/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 84 | 103 |
+| gemma4:26b-a4b-it-qat (linux-v4) | 30/33 | 2/3 | 2/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 78 | 106 |
+| gpt-oss:20b (linux-v3) | 30/33 | 3/3 | 2/3 | 3/3 | 2/3 | 3/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 62 | 83 |
+
+Fully on the GPU, gemma4:26b runs about 2.5 times faster than at 97% (103 against 43 tok/s, and 84 against 201 s
+a task).
+
+Screen of models released in the last six months that fit 16 GB at 64k, harness linux-v5, every task once:
+
+| model | pass | avg s | tok/s | notes |
+|---|---|---|---|---|
+| MiniCPM5-15B-A2.5B Q4_K_M | 11/11 | 42 | 147 | went to the final round |
+| Qwen3.8-27B UD-IQ3_S | 11/11 | 163 | 30 | dense 27B; slower than gpt-oss, so dropped |
+| Inkling-2-Mini UD-Q3_K_XL | 0/11 | 24 | | empty replies: Ollama can't use this GGUF's chat template |
+
+### llama.cpp speculative decoding
+
+Ollama's bundled `llama-server` was run directly on gemma4:26b's QAT GGUF with its MTP draft head, generating 1500
+tokens for three prompts (new code, a whole-file rewrite, and an explanation):
+
+| setup | context | tok/s |
+|---|---|---|
+| no drafting | 64k or 32k | 110–115 |
+| ngram-mod | 64k | 116–117, and 156 on the rewrite |
+| MTP draft | 32k | 150–160 |
+| MTP draft, q8_0 cache, `-ub 256` | 64k | 138–154 |
+
+MTP gives about 1.3 times the speed, but at 64k it only fits with a q8_0 cache and a smaller batch. That falls short
+of the 1.5 times that would justify a second backend, and MiniCPM5 under Ollama is already faster per task, so
+localcode stays on Ollama. To run `llama-server` from Ollama's install, set
+`LD_LIBRARY_PATH=/usr/local/lib/ollama:/usr/local/lib/ollama/cuda_v13` and
+`GGML_BACKEND_PATH=/usr/local/lib/ollama/cuda_v13/libggml-cuda.so`, or it silently runs on the CPU.
+
+### Earlier rounds: 32k context, q8_0 cache, desktop on the same card
+
+These used `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`, a 32k context, and the desktop took about
+330 MiB of the card, so gemma4:26b ran at 97% on the GPU.
+
+#### Final round: harness linux-v2, every task three times
 
 | model | pass | js-router | shop-backorder | shop-cli-crash | shop-env-override | shop-paging-bug | shop-receipt | shop-rename | shop-where | textstats-fix | todo-due | ttl-cache | avg s | tok/s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -26,7 +73,7 @@ entirely, so it's the choice when speed matters more than the last few percent.
 High effort made gpt-oss worse, not better: it thought three times as long and more runs looped or hit the step
 limit (15 of 33). flint:40b-a2b was stopped after 4 runs (all passed) because it averaged about 10 minutes a task.
 
-### Screen: harness linux-v1, every task once
+#### Screen: harness linux-v1, every task once
 
 | model | pass | avg s | tok/s | on GPU | notes |
 |---|---|---|---|---|---|
@@ -41,7 +88,7 @@ limit (15 of 33). flint:40b-a2b was stopped after 4 runs (all passed) because it
 
 `nimble-v3:9b` isn't a chat model, and `ornith-1.5:9b` failed to download (`Error: EOF` from Ollama 0.40.21).
 
-### Calibration and server settings
+#### Calibration and server settings
 
 One run of `shop-paging-bug` each, read from `ollama ps`, `nvidia-smi` and the traces:
 
@@ -70,6 +117,8 @@ linux-v2 adds two fixes found in linux-v1 traces, and two later fixes came from 
 - gemma4:12b copied `read_file`'s line numbers into whole-file content; `write_file` and `apply_files` now take them off.
 - gpt-oss sometimes writes words before a call's arguments ("Let's read top_words.{...}") and Ollama rejects the
   whole request; the call is now repaired from the error.
+- Gemma 4 sometimes ends a reply with raw tool-call markup (`<|tool_call>...`) that Ollama didn't parse; localcode
+  used to take it as the final answer. It now asks again (linux-v5).
 
 ## Apple M2 MacBook Air (24 GB)
 
