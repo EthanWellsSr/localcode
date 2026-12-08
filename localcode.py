@@ -54,6 +54,9 @@ DEFAULT_MODEL = "gemma4:26b-a4b-it-qat"
 VERSION = "1.6.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "65536"))
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
+# Layers Ollama puts on the GPU. Ollama keeps a safety margin and may leave a model that nearly fits a few percent on the
+# CPU, which can cost most of its speed (gemma4:26b on a 16 GB RTX 5060 Ti: 43 tok/s at 97% GPU, 117 tok/s with 999).
+NUM_GPU = int(os.environ["LOCALCODE_NUM_GPU"]) if os.environ.get("LOCALCODE_NUM_GPU", "").strip() else None
 MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
@@ -2408,6 +2411,8 @@ class Agent:
         messages = [with_context(m) for m in messages]
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT}}
+        if NUM_GPU is not None:
+            payload["options"]["num_gpu"] = NUM_GPU
         if self.think and not self.direct_tools:
             payload["think"] = think_value(self.think)
         if self.direct_tools:
@@ -2517,7 +2522,13 @@ class Agent:
         if stats.get("eval_count") and self.placement_checked != self.model:
             self.placement_checked = self.model
             share = gpu_share(self.model)
-            if share is not None and share < 0.98 and self.model != recommended_model()[0]:
+            nearly = share is not None and 0.9 <= share < 0.98 and NUM_GPU is None
+            if nearly:
+                print(dim(f"  ! {self.model} is running {100 - round(share * 100)}% on the CPU, which can cost most "
+                          "of its speed. It nearly fits: LOCALCODE_NUM_GPU=999 puts all of it on the GPU if the card "
+                          "has room."))
+                trace("placement", gpu_share=round(share, 3))
+            elif share is not None and share < 0.98 and self.model != recommended_model()[0]:
                 where = "entirely on the CPU" if share < 0.02 else f"{100 - round(share * 100)}% on the CPU"
                 print(yellow(f"  ! {self.model} doesn't fit in GPU memory and is running {where}, which is "
                              "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "

@@ -167,3 +167,35 @@ class RunawayTest(AgentTest):
         agent = Agent("m", Tools(self.root, auto_approve=True))
         self.assertIsNone(self.run_agent(agent, "explain"))
         self.assertIn("started repeating itself", fake.payloads[1]["messages"][-1]["content"])
+
+
+class PlacementTest(AgentTest):
+    def test_num_gpu_is_sent_when_set(self):
+        fake = localcode.ollama = FakeOllama(["answer"])
+        saved, localcode.NUM_GPU = localcode.NUM_GPU, 999
+        try:
+            self.run_agent(Agent("m", Tools(self.root, auto_approve=True)), "hi")
+        finally:
+            localcode.NUM_GPU = saved
+        self.assertEqual(fake.payloads[0]["options"]["num_gpu"], 999)
+
+    def test_no_num_gpu_by_default(self):
+        fake = localcode.ollama = FakeOllama(["answer"])
+        saved, localcode.NUM_GPU = localcode.NUM_GPU, None
+        try:
+            self.run_agent(Agent("m", Tools(self.root, auto_approve=True)), "hi")
+        finally:
+            localcode.NUM_GPU = saved
+        self.assertNotIn("num_gpu", fake.payloads[0]["options"])
+
+    def test_nearly_fitting_model_gets_the_num_gpu_hint(self):
+        localcode.ollama = FakeOllama(["answer"])
+        localcode.gpu_share = lambda model: 0.97
+        saved, localcode.NUM_GPU = localcode.NUM_GPU, None
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                Agent(localcode.DEFAULT_MODEL, Tools(self.root, auto_approve=True)).run("hi")
+        finally:
+            localcode.NUM_GPU = saved
+        self.assertIn("LOCALCODE_NUM_GPU=999", out.getvalue())
