@@ -52,7 +52,7 @@ if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
 DEFAULT_MODEL = "gemma4:26b-a4b-it-qat"
 VERSION = "1.6.0"
-NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
+NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "65536"))
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
 MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
@@ -2991,12 +2991,15 @@ _gpu = None
 
 
 def fits_gpu(size_bytes):
-    """Whether a model of this size, plus room for the context (about 2 GB at 32k), fits in GPU memory; None if there's no GPU."""
+    """Whether a model of this size, plus room for the context, fits in GPU memory; None if there's no GPU.
+
+    About 2 GB at 64k: gpt-oss:20b and gemma4:26b mostly use sliding-window attention, and on a 16 GB RTX 5060 Ti their
+    whole context cache took 0.2-0.7 GB at 32k-64k, with Ollama's compute buffers on top."""
     global _gpu
     if _gpu is None:
         _gpu = gpu_memory()
     budget = _gpu[0]
-    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 32768 <= budget
+    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 65536 <= budget
 
 
 def pick_model(current, chooser=pick):

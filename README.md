@@ -185,7 +185,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | Env var | Default |
 | --- | --- |
 | `LOCALCODE_MODEL` | the last model you picked, else `gemma4:26b-a4b-it-qat` |
-| `LOCALCODE_NUM_CTX` | `32768` |
+| `LOCALCODE_NUM_CTX` | `65536` |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_SHOW_THINKING` | off; `1` prints reasoning models' thinking in full |
 | `LOCALCODE_MAX_OUTPUT` | `12288` tokens per reply, thinking included |

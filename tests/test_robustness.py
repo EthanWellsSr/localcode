@@ -203,3 +203,16 @@ class OllamaErrorTest(unittest.TestCase):
         message = localcode.ollama_error(error)
         self.assertTrue(message.startswith("Ollama: mlx runner failed"))
         self.assertIn("LOCALCODE_NUM_CTX", message)
+
+
+class FitsGpuTest(unittest.TestCase):
+    def test_room_for_the_default_context(self):
+        saved = localcode._gpu
+        try:
+            localcode._gpu = (15.9, "16 GB NVIDIA GPU")
+            self.assertTrue(localcode.fits_gpu(13 * 10**9))  # gpt-oss:20b fits a 16 GB card at 64k
+            self.assertFalse(localcode.fits_gpu(15 * 10**9))  # gemma4:26b leaves a little on the CPU
+            localcode._gpu = (0.0, "no GPU found")
+            self.assertIsNone(localcode.fits_gpu(10**9))
+        finally:
+            localcode._gpu = saved
