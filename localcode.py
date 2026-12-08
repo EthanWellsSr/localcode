@@ -2043,9 +2043,10 @@ def close_json(text):
     return text + ('"' if in_string else "") + "".join(reversed(stack))
 
 
-# Errors from Ollama's own tool-call parsers, such as "error parsing tool call: ..." or Gemma 4's "expected '{' in
-# tool call": the model wrote a malformed call, which is worth asking for again rather than ending the turn.
-TOOL_CALL_ERROR = re.compile(r"\btool call\b", re.I)
+# Errors from Ollama's own tool-call parsers, such as "error parsing tool call: ...", or Gemma 4's "expected '{' in
+# tool call" and 'invalid arguments in call to tool "edit_file": ...': the model wrote a malformed call, which is
+# worth asking for again rather than ending the turn.
+TOOL_CALL_ERROR = re.compile(r"\btool call\b|\bcall to tool\b", re.I)
 TOOL_PARSE_ERROR = re.compile(r"error parsing tool call: raw='(?P<raw>.*)', err=(?P<err>[^\n]*)$", re.S)
 
 

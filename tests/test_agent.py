@@ -93,6 +93,14 @@ class AgentTest(unittest.TestCase):
         self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
         self.assertIn("expected '{' in tool call", fake.payloads[1]["messages"][-1]["content"])
 
+    def test_gemma_invalid_arguments_error_is_resent(self):
+        bad = {"error": "invalid arguments in call to tool \"edit_file\": invalid character 'o' after object "
+                        "key:value pair\nrepair failed to produce valid JSON arguments"}
+        fake = localcode.ollama = FakeOllama([bad, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "change total"))
+        self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
