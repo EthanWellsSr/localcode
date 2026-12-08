@@ -2056,6 +2056,8 @@ def recover_tool_call(error):
     if not m:
         return []
     raw = m.group("raw").strip()
+    if not raw.startswith("{") and "{" in raw:
+        raw = raw[raw.index("{"):]  # words before the arguments, as in "Let's read it.{...}"
     # Content in a JavaScript template literal (`...`) or Python triple quotes instead of a JSON string.
     raw = re.sub(r'(:\s*)(`|"""|\'\'\')(.*?)\2(\s*[,}\]])', lambda g: g.group(1) + json.dumps(g.group(3)) + g.group(4),
                  raw, flags=re.S)
@@ -2420,7 +2422,13 @@ class Agent:
         spinner = Spinner()
         think_start, thinking = None, ""
         self.cut_off = None
-        chunks = ollama("/api/chat", payload, stream=True)
+        try:
+            chunks = ollama("/api/chat", payload, stream=True)
+        except RuntimeError as error:
+            # Ollama can also reject a malformed tool call with an error status instead of an error chunk.
+            if not TOOL_CALL_ERROR.search(str(error)):
+                raise
+            chunks = iter([{"error": str(error)}])
         generated, checked = 0, 0
         try:
             for chunk in chunks:

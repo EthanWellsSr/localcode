@@ -20,6 +20,8 @@ class FakeOllama:
             return {"models": []}
         self.payloads.append(payload)
         reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
         if isinstance(reply, str):
             reply = {"message": {"content": reply}}
         return iter([reply, {"done": True, "eval_count": 5, "eval_duration": 10**9, "prompt_eval_count": 10}])
@@ -71,6 +73,16 @@ class AgentTest(unittest.TestCase):
         agent = Agent("m", Tools(self.root, auto_approve=True))
         self.assertIsNone(self.run_agent(agent, "read shop.py"))
         self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
+
+    def test_rejected_call_with_words_before_it_is_repaired(self):
+        # gpt-oss sometimes writes words before the arguments; Ollama then rejects the request outright.
+        error = RuntimeError("Ollama: error parsing tool call: raw='Let's read total.{\"path\":\"shop.py\",\"symbol\":"
+                             "\"total\"}', err=invalid character 'L' looking for beginning of value")
+        fake = localcode.ollama = FakeOllama([error, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "read total"))
+        self.assertEqual(len(fake.payloads), 2)
+        self.assertTrue(any(m.get("role") == "tool" and "return sum(order)" in m["content"] for m in agent.messages))
 
     def test_other_tool_call_parser_errors_are_resent(self):
         # Gemma 4's parser in Ollama reports malformed calls in its own words.
