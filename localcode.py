@@ -50,10 +50,13 @@ from localcode_ui import (
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
-DEFAULT_MODEL = "gemma4:26b-a4b-it-qat"
+DEFAULT_MODEL = "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M"
 VERSION = "1.6.0"
-NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "32768"))
+NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "65536"))
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
+# Layers Ollama puts on the GPU. Ollama keeps a safety margin and may leave a model that nearly fits a few percent on the
+# CPU, which can cost most of its speed (gemma4:26b on a 16 GB RTX 5060 Ti: 43 tok/s at 97% GPU, 117 tok/s with 999).
+NUM_GPU = int(os.environ["LOCALCODE_NUM_GPU"]) if os.environ.get("LOCALCODE_NUM_GPU", "").strip() else None
 MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
@@ -321,6 +324,13 @@ def strip_read_prefixes(text):
     if not any(line.strip() for line in lines) or not all(READ_PREFIX.match(line) or not line.strip() for line in lines):
         return None
     return "\n".join(READ_PREFIX.sub("", line, count=1) for line in lines)
+
+
+def without_read_prefixes(content):
+    """Whole-file content with read_file's line numbers taken off, when the model copied every line with them
+    (seen from gemma4:12b); otherwise the content unchanged."""
+    stripped = strip_read_prefixes(content)
+    return content if stripped is None else stripped
 
 
 def _indent(line):
@@ -1038,7 +1048,7 @@ class Tools:
                 continue
             if old is not None and self.full_reads.get(path) != sha256(old).digest():
                 unread.append((path, old))
-            changes[path] = (old, keep_line_endings(item["content"], old).encode())
+            changes[path] = (old, keep_line_endings(without_read_prefixes(item["content"]), old).encode())
         if unread:
             # Whole-file content is only safe against a version the model has seen; show every file it hasn't.
             names = ", ".join(self.rel(path) for path, _ in unread)
@@ -1110,7 +1120,7 @@ class Tools:
         data = p.read_bytes() if p.is_file() else None
         if data is not None and looks_like_patch(content):
             return self.apply_patch(content, path)  # writing the diff itself would destroy the file
-        content = keep_line_endings(content, data)
+        content = keep_line_endings(without_read_prefixes(content), data)
         refusal = data is not None and self.rewrite_refusal(p, data.decode(errors="replace"), content)
         if refusal:
             return refusal
@@ -1987,6 +1997,7 @@ def runaway(text, probe=120, window=4000, times=6):
     return tail.count(text[-probe:]) >= times
 
 
+CALL_MARKUP_RE = re.compile(r"<\|tool_call>|<tool_call\|>|<\|tool_response>|<\|tool>|<channel\|>|<\|channel>")
 XML_CALL_RE = re.compile(r"<function=([\w-]+)>(.*?)</function>", re.S)
 XML_PARAM_RE = re.compile(r"<parameter=([\w-]+)>\n?(.*?)\n?</parameter>", re.S)
 
@@ -2036,6 +2047,10 @@ def close_json(text):
     return text + ('"' if in_string else "") + "".join(reversed(stack))
 
 
+# Errors from Ollama's own tool-call parsers, such as "error parsing tool call: ...", or Gemma 4's "expected '{' in
+# tool call" and 'invalid arguments in call to tool "edit_file": ...': the model wrote a malformed call, which is
+# worth asking for again rather than ending the turn.
+TOOL_CALL_ERROR = re.compile(r"\btool call\b|\bcall to tool\b", re.I)
 TOOL_PARSE_ERROR = re.compile(r"error parsing tool call: raw='(?P<raw>.*)', err=(?P<err>[^\n]*)$", re.S)
 
 
@@ -2046,6 +2061,8 @@ def recover_tool_call(error):
     if not m:
         return []
     raw = m.group("raw").strip()
+    if not raw.startswith("{") and "{" in raw:
+        raw = raw[raw.index("{"):]  # words before the arguments, as in "Let's read it.{...}"
     # Content in a JavaScript template literal (`...`) or Python triple quotes instead of a JSON string.
     raw = re.sub(r'(:\s*)(`|"""|\'\'\')(.*?)\2(\s*[,}\]])', lambda g: g.group(1) + json.dumps(g.group(3)) + g.group(4),
                  raw, flags=re.S)
@@ -2395,6 +2412,8 @@ class Agent:
         messages = [with_context(m) for m in messages]
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT}}
+        if NUM_GPU is not None:
+            payload["options"]["num_gpu"] = NUM_GPU
         if self.think and not self.direct_tools:
             payload["think"] = think_value(self.think)
         if self.direct_tools:
@@ -2410,12 +2429,18 @@ class Agent:
         spinner = Spinner()
         think_start, thinking = None, ""
         self.cut_off = None
-        chunks = ollama("/api/chat", payload, stream=True)
+        try:
+            chunks = ollama("/api/chat", payload, stream=True)
+        except RuntimeError as error:
+            # Ollama can also reject a malformed tool call with an error status instead of an error chunk.
+            if not TOOL_CALL_ERROR.search(str(error)):
+                raise
+            chunks = iter([{"error": str(error)}])
         generated, checked = 0, 0
         try:
             for chunk in chunks:
                 if "error" in chunk:
-                    if "error parsing tool call" not in str(chunk["error"]):
+                    if not TOOL_CALL_ERROR.search(str(chunk["error"])):
                         raise RuntimeError(chunk["error"])
                     # The model sent a tool call Ollama couldn't parse; repair it, or ask for it again.
                     recovered = recover_tool_call(str(chunk["error"]))
@@ -2481,6 +2506,11 @@ class Agent:
                     content = ""
             else:
                 tool_calls = parse_text_tool_calls(content)
+                if not tool_calls and CALL_MARKUP_RE.search(content):
+                    # Raw chat-template markup (Gemma 4's <|tool_response> and <channel|>) means the model tried to
+                    # call a tool and the call never parsed. It isn't an answer; ask for the call again.
+                    self.call_error = "the reply had raw tool-call markup instead of a tool call"
+                    content = ""
         if constrain:
             if tool_calls:
                 content, native = "", True
@@ -2498,7 +2528,13 @@ class Agent:
         if stats.get("eval_count") and self.placement_checked != self.model:
             self.placement_checked = self.model
             share = gpu_share(self.model)
-            if share is not None and share < 0.98 and self.model != recommended_model()[0]:
+            nearly = share is not None and 0.9 <= share < 0.98 and NUM_GPU is None
+            if nearly:
+                print(dim(f"  ! {self.model} is running {100 - round(share * 100)}% on the CPU, which can cost most "
+                          "of its speed. It nearly fits: LOCALCODE_NUM_GPU=999 puts all of it on the GPU if the card "
+                          "has room."))
+                trace("placement", gpu_share=round(share, 3))
+            elif share is not None and share < 0.98 and self.model != recommended_model()[0]:
                 where = "entirely on the CPU" if share < 0.02 else f"{100 - round(share * 100)}% on the CPU"
                 print(yellow(f"  ! {self.model} doesn't fit in GPU memory and is running {where}, which is "
                              "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "
@@ -2949,10 +2985,18 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
-# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
-# gemma4:26b is a mixture of experts (about 4B parameters active per token), so it stays fast even when part of it
-# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely.
-RECOMMENDED = [(14.5, DEFAULT_MODEL, 15), (0, "gemma4:12b-it-qat", 7)]
+# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md. MiniCPM5 takes
+# about 11 GB at a 64k context; below that, gemma4:12b.
+RECOMMENDED = [(11, DEFAULT_MODEL, 9), (0, "gemma4:12b-it-qat", 7)]
+
+
+# Models that /model marks as recommended, each for its own use. On a 16 GB RTX 5060 Ti at 64k, every layer on the GPU
+# and every task five times, the three tied on accuracy (52-53 of 55) and differed in speed and memory.
+PICKS = {
+    DEFAULT_MODEL: "the default; fastest, about 11 GB",
+    "gemma4:26b-a4b-it-qat": "best on Macs and when partly on the CPU",
+    "gpt-oss:20b": "fast, uses the least context",
+}
 
 
 def recommended_model():
@@ -2971,12 +3015,22 @@ _gpu = None
 
 
 def fits_gpu(size_bytes):
-    """Whether a model of this size, plus room for the context (about 2 GB at 32k), fits in GPU memory; None if there's no GPU."""
+    """Whether a model of this size, plus room for the context, fits in GPU memory; None if there's no GPU.
+
+    About 2 GB at 64k: gpt-oss:20b and gemma4:26b mostly use sliding-window attention, and on a 16 GB RTX 5060 Ti their
+    whole context cache took 0.2-0.7 GB at 32k-64k, with Ollama's compute buffers on top."""
     global _gpu
     if _gpu is None:
         _gpu = gpu_memory()
     budget = _gpu[0]
-    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 32768 <= budget
+    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 65536 <= budget
+
+
+def recommendation(name, best):
+    """The /model label for a recommended model: one of PICKS, or the best fit for this machine's GPU memory."""
+    if name in PICKS:
+        return f"  · recommended: {PICKS[name]}"
+    return "  · recommended" if name == best else ""
 
 
 def pick_model(current, chooser=pick):
@@ -2991,7 +3045,7 @@ def pick_model(current, chooser=pick):
     rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
             + ("  (current)" if m["name"] == current else "")
             + ("" if m["tools"] else "  · text fallback") + placement(m)
-            + ("  · recommended" if m["name"] == best else "") for m in models]
+            + recommendation(m["name"], best) for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
              "Choose your Ollama model · type a name, size, or capability to filter")

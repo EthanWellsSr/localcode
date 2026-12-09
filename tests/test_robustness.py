@@ -83,6 +83,13 @@ class PatchToolsTest(unittest.TestCase):
         self.assertTrue(result.startswith("Applied 1 files"), result)
         self.assertTrue((self.root / "config.py").read_text().endswith("    return 5\n"))
 
+    def test_whole_file_content_with_read_line_numbers_is_cleaned(self):
+        numbered = "    1| def f():\n    2|     return 1\n"
+        self.assertTrue(self.tools.apply_files([{"path": "a.py", "content": numbered}]).startswith("Applied"))
+        self.assertEqual((self.root / "a.py").read_text(), "def f():\n    return 1\n")
+        self.assertTrue(self.tools.write_file("b.py", numbered).startswith("Wrote 2 lines"))
+        self.assertEqual((self.root / "b.py").read_text(), "def f():\n    return 1\n")
+
     def test_hidden_apply_patch_tool_and_alias(self):
         result = self.tools.call("apply_patch", {"input": CODEX_PATCH})
         self.assertTrue(result.startswith("Patched config.py"), result)
@@ -196,3 +203,37 @@ class OllamaErrorTest(unittest.TestCase):
         message = localcode.ollama_error(error)
         self.assertTrue(message.startswith("Ollama: mlx runner failed"))
         self.assertIn("LOCALCODE_NUM_CTX", message)
+
+
+class RecommendationTest(unittest.TestCase):
+    def test_picks_are_labelled_with_their_use(self):
+        self.assertIn("Macs", localcode.recommendation("gemma4:26b-a4b-it-qat", "x"))
+        self.assertIn("recommended: fast", localcode.recommendation("gpt-oss:20b", "x"))
+        self.assertIn("default", localcode.recommendation(localcode.DEFAULT_MODEL, localcode.DEFAULT_MODEL))
+
+    def test_recommended_for_gpu_memory(self):
+        saved = localcode._gpu
+        try:
+            localcode._gpu = (15.9, "16 GB NVIDIA GPU")
+            self.assertEqual(localcode.recommended_model()[0], localcode.DEFAULT_MODEL)
+            localcode._gpu = (8.0, "8 GB NVIDIA GPU")
+            self.assertEqual(localcode.recommended_model()[0], "gemma4:12b-it-qat")
+        finally:
+            localcode._gpu = saved
+
+    def test_best_fit_is_still_marked(self):
+        self.assertEqual(localcode.recommendation("gemma4:12b-it-qat", "gemma4:12b-it-qat"), "  · recommended")
+        self.assertEqual(localcode.recommendation("llama3:8b", "gemma4:12b-it-qat"), "")
+
+
+class FitsGpuTest(unittest.TestCase):
+    def test_room_for_the_default_context(self):
+        saved = localcode._gpu
+        try:
+            localcode._gpu = (15.9, "16 GB NVIDIA GPU")
+            self.assertTrue(localcode.fits_gpu(13 * 10**9))  # gpt-oss:20b fits a 16 GB card at 64k
+            self.assertFalse(localcode.fits_gpu(15 * 10**9))  # gemma4:26b leaves a little on the CPU
+            localcode._gpu = (0.0, "no GPU found")
+            self.assertIsNone(localcode.fits_gpu(10**9))
+        finally:
+            localcode._gpu = saved

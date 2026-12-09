@@ -20,6 +20,8 @@ class FakeOllama:
             return {"models": []}
         self.payloads.append(payload)
         reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
         if isinstance(reply, str):
             reply = {"message": {"content": reply}}
         return iter([reply, {"done": True, "eval_count": 5, "eval_duration": 10**9, "prompt_eval_count": 10}])
@@ -70,6 +72,42 @@ class AgentTest(unittest.TestCase):
         fake = localcode.ollama = FakeOllama([bad, "answer"])
         agent = Agent("m", Tools(self.root, auto_approve=True))
         self.assertIsNone(self.run_agent(agent, "read shop.py"))
+        self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
+
+    def test_rejected_call_with_words_before_it_is_repaired(self):
+        # gpt-oss sometimes writes words before the arguments; Ollama then rejects the request outright.
+        error = RuntimeError("Ollama: error parsing tool call: raw='Let's read total.{\"path\":\"shop.py\",\"symbol\":"
+                             "\"total\"}', err=invalid character 'L' looking for beginning of value")
+        fake = localcode.ollama = FakeOllama([error, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "read total"))
+        self.assertEqual(len(fake.payloads), 2)
+        self.assertTrue(any(m.get("role") == "tool" and "return sum(order)" in m["content"] for m in agent.messages))
+
+    def test_other_tool_call_parser_errors_are_resent(self):
+        # Gemma 4's parser in Ollama reports malformed calls in its own words.
+        bad = {"error": "expected '{' in tool call"}
+        fake = localcode.ollama = FakeOllama([bad, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "read shop.py"))
+        self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
+        self.assertIn("expected '{' in tool call", fake.payloads[1]["messages"][-1]["content"])
+
+    def test_raw_tool_call_markup_is_not_an_answer(self):
+        # gemma4:26b once wrote its call as template text, which ended the task as if it were the answer.
+        leaked = "bash\npython3 -m shopkit.cli stock products.json\n<channel|><|tool_response>"
+        fake = localcode.ollama = FakeOllama([leaked, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "run the cli"))
+        self.assertEqual(len(fake.payloads), 2)
+        self.assertIn("raw tool-call markup", fake.payloads[1]["messages"][-1]["content"])
+
+    def test_gemma_invalid_arguments_error_is_resent(self):
+        bad = {"error": "invalid arguments in call to tool \"edit_file\": invalid character 'o' after object "
+                        "key:value pair\nrepair failed to produce valid JSON arguments"}
+        fake = localcode.ollama = FakeOllama([bad, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "change total"))
         self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
 
 
@@ -138,3 +176,35 @@ class RunawayTest(AgentTest):
         agent = Agent("m", Tools(self.root, auto_approve=True))
         self.assertIsNone(self.run_agent(agent, "explain"))
         self.assertIn("started repeating itself", fake.payloads[1]["messages"][-1]["content"])
+
+
+class PlacementTest(AgentTest):
+    def test_num_gpu_is_sent_when_set(self):
+        fake = localcode.ollama = FakeOllama(["answer"])
+        saved, localcode.NUM_GPU = localcode.NUM_GPU, 999
+        try:
+            self.run_agent(Agent("m", Tools(self.root, auto_approve=True)), "hi")
+        finally:
+            localcode.NUM_GPU = saved
+        self.assertEqual(fake.payloads[0]["options"]["num_gpu"], 999)
+
+    def test_no_num_gpu_by_default(self):
+        fake = localcode.ollama = FakeOllama(["answer"])
+        saved, localcode.NUM_GPU = localcode.NUM_GPU, None
+        try:
+            self.run_agent(Agent("m", Tools(self.root, auto_approve=True)), "hi")
+        finally:
+            localcode.NUM_GPU = saved
+        self.assertNotIn("num_gpu", fake.payloads[0]["options"])
+
+    def test_nearly_fitting_model_gets_the_num_gpu_hint(self):
+        localcode.ollama = FakeOllama(["answer"])
+        localcode.gpu_share = lambda model: 0.97
+        saved, localcode.NUM_GPU = localcode.NUM_GPU, None
+        out = io.StringIO()
+        try:
+            with redirect_stdout(out):
+                Agent(localcode.DEFAULT_MODEL, Tools(self.root, auto_approve=True)).run("hi")
+        finally:
+            localcode.NUM_GPU = saved
+        self.assertIn("LOCALCODE_NUM_GPU=999", out.getvalue())
