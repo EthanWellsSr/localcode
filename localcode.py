@@ -50,7 +50,7 @@ from localcode_ui import (
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
-DEFAULT_MODEL = "gemma4:26b-a4b-it-qat"
+DEFAULT_MODEL = "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M"
 VERSION = "1.6.0"
 NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "65536"))
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
@@ -2985,18 +2985,17 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
-# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
-# gemma4:26b is a mixture of experts (about 4B parameters active per token), so it stays fast even when part of it
-# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely.
-RECOMMENDED = [(14.5, DEFAULT_MODEL, 15), (0, "gemma4:12b-it-qat", 7)]
+# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md. MiniCPM5 takes
+# about 11 GB at a 64k context; below that, gemma4:12b.
+RECOMMENDED = [(11, DEFAULT_MODEL, 9), (0, "gemma4:12b-it-qat", 7)]
 
 
 # Models that /model marks as recommended, each for its own use. On a 16 GB RTX 5060 Ti at 64k, every layer on the GPU
 # and every task five times, the three tied on accuracy (52-53 of 55) and differed in speed and memory.
 PICKS = {
-    DEFAULT_MODEL: "the default; also best on Macs",
+    DEFAULT_MODEL: "the default; fastest, about 11 GB",
+    "gemma4:26b-a4b-it-qat": "best on Macs and when partly on the CPU",
     "gpt-oss:20b": "fast, uses the least context",
-    "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M": "fastest, about 11 GB",
 }
 
 

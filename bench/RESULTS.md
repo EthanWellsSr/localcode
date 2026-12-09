@@ -18,8 +18,8 @@ display moved to a second card, which freed enough memory for gemma4:26b to fit 
 **Three models are recommended for 16 GB, each for its own use.** Over five runs of every task they tied on
 accuracy: `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` passed 52/55 and gemma4:26b and gpt-oss:20b 53/55 each.
 MiniCPM5 is the fastest (39 s a task) and smallest (about 11 GB at 64k); gpt-oss:20b is fast (52 s) and uses the
-fewest tokens; gemma4:26b (83 s) stays the default because it also does best on Macs, where part of it runs on the
-CPU.
+fewest tokens; gemma4:26b (83 s) is the pick for Macs, where part of it runs on the CPU. MiniCPM5 is localcode's
+default.
 
 Final round, harness linux-v5, every task three times:
 

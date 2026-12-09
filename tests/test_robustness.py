@@ -207,9 +207,19 @@ class OllamaErrorTest(unittest.TestCase):
 
 class RecommendationTest(unittest.TestCase):
     def test_picks_are_labelled_with_their_use(self):
-        self.assertIn("fastest", localcode.recommendation("hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M", "x"))
+        self.assertIn("Macs", localcode.recommendation("gemma4:26b-a4b-it-qat", "x"))
         self.assertIn("recommended: fast", localcode.recommendation("gpt-oss:20b", "x"))
         self.assertIn("default", localcode.recommendation(localcode.DEFAULT_MODEL, localcode.DEFAULT_MODEL))
+
+    def test_recommended_for_gpu_memory(self):
+        saved = localcode._gpu
+        try:
+            localcode._gpu = (15.9, "16 GB NVIDIA GPU")
+            self.assertEqual(localcode.recommended_model()[0], localcode.DEFAULT_MODEL)
+            localcode._gpu = (8.0, "8 GB NVIDIA GPU")
+            self.assertEqual(localcode.recommended_model()[0], "gemma4:12b-it-qat")
+        finally:
+            localcode._gpu = saved
 
     def test_best_fit_is_still_marked(self):
         self.assertEqual(localcode.recommendation("gemma4:12b-it-qat", "gemma4:12b-it-qat"), "  · recommended")

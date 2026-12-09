@@ -20,7 +20,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | iex
 ```
 
-Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download the recommended model for your GPU memory if you have no models: `gemma4:26b-a4b-it-qat` (about 15 GB), or `gemma4:12b-it-qat` (about 7 GB) on machines with less than about 14 GB for the GPU.
+Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download the recommended model for your GPU memory if you have no models: `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` (about 9 GB to download), or `gemma4:12b-it-qat` (about 7 GB) on machines with less than about 11 GB for the GPU.
 
 localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. Run `localcode --uninstall` to remove a default installation.
 
@@ -184,7 +184,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 
 | Env var | Default |
 | --- | --- |
-| `LOCALCODE_MODEL` | the last model you picked, else `gemma4:26b-a4b-it-qat` |
+| `LOCALCODE_MODEL` | the last model you picked, else `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` |
 | `LOCALCODE_NUM_CTX` | `65536` |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_NUM_GPU` | Ollama's choice; `999` puts every layer of the model on the GPU (see Model notes) |
@@ -225,11 +225,11 @@ Some models print tool calls as text instead of returning them as structured cal
 
 | model | use it for | passed | time per task | memory at 64k |
 |---|---|---|---|---|
-| `gemma4:26b-a4b-it-qat` | the default; the best choice on Macs and when part of the model must run on the CPU | 53/55 | 83 s | about 15.8 GB |
+| `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` | the default: the fastest and the smallest, leaving the most room for other work | 52/55 | 39 s | about 11 GB |
 | `gpt-oss:20b` | fast and well tested; it uses the fewest tokens per task, so long sessions fill the context slowest | 53/55 | 52 s | about 13 GB |
-| `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` | the fastest, and the smallest, leaving the most room for other work | 52/55 | 39 s | about 11 GB |
+| `gemma4:26b-a4b-it-qat` | Macs, and whenever part of the model must run on the CPU | 53/55 | 83 s | about 15.8 GB |
 
-Install any of them with `ollama pull <model>`. gemma4:26b is a mixture-of-experts model with about 4B parameters active per token, so it stays usable when part of it runs on the CPU: on a 24 GB M2 MacBook Air it passed every task twice (22/22) at about 25 tok/s with 40% on the CPU, against 19/22 for gpt-oss:20b. On a 16 GB card it only fits entirely when nothing else, such as the desktop, uses that card; at 97% on the GPU it is 2.5 times slower. MiniCPM5's misses were all one detail: in the `ttl-cache` task its `delete()` reported success for expired keys. With less than about 14 GB of GPU memory, localcode recommends `gemma4:12b-it-qat` on first run. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
+Install any of them with `ollama pull <model>`. gemma4:26b is a mixture-of-experts model with about 4B parameters active per token, so it stays usable when part of it runs on the CPU: on a 24 GB M2 MacBook Air it passed every task twice (22/22) at about 25 tok/s with 40% on the CPU, against 19/22 for gpt-oss:20b. On a 16 GB card it only fits entirely when nothing else, such as the desktop, uses that card; at 97% on the GPU it is 2.5 times slower. MiniCPM5's misses were all one detail: in the `ttl-cache` task its `delete()` reported success for expired keys. MiniCPM5 hasn't been benchmarked on a Mac yet; gemma4:26b has. With less than about 11 GB of GPU memory, localcode recommends `gemma4:12b-it-qat` on first run. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
 
 On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes and processed
 prompts up to twice as fast in the benchmarks, with no change in pass rates. To turn it on, run
