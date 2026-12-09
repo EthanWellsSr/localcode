@@ -28,6 +28,19 @@ Final round, harness linux-v5, every task three times:
 | gemma4:26b-a4b-it-qat (linux-v4) | 30/33 | 2/3 | 2/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 78 | 106 |
 | gpt-oss:20b (linux-v3) | 30/33 | 3/3 | 2/3 | 3/3 | 2/3 | 3/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 | 62 | 83 |
 
+Five runs of every task, harness linux-v5, same settings, with 95% Wilson intervals on the pass rate:
+
+| model | pass | 95% interval | failed runs | avg s | avg tokens | tok/s |
+|---|---|---|---|---|---|---|
+| MiniCPM5-15B-A2.5B Q4_K_M | 52/55 (95%) | 85–98% | ttl-cache 3 | **39** | 4684 | 147 |
+| gemma4:26b-a4b-it-qat | 53/55 (96%) | 88–99% | shop-receipt (looped), ttl-cache | 83 | 7407 | 102 |
+| gpt-oss:20b | 53/55 (96%) | 88–99% | shop-env-override (looped), shop-receipt | 52 | 3453 | 88 |
+
+The three are tied on accuracy: the intervals overlap almost completely. They differ on speed, and MiniCPM5 is
+fastest per task. Its failures are all on one task, `ttl-cache`, which it passed 13 of 18 times across all rounds;
+it passed every run of every other task. gpt-oss hit the step limit in 7 of 55 runs (most still passed) and made
+the most tool-call errors (50, against 8–10).
+
 Fully on the GPU, gemma4:26b runs about 2.5 times faster than at 97% (103 against 43 tok/s, and 84 against 201 s
 a task).
 
