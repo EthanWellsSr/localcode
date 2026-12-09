@@ -37,7 +37,7 @@ Five runs of every task, harness linux-v5, same settings, with 95% Wilson interv
 | gpt-oss:20b | 53/55 (96%) | 88–99% | shop-env-override (looped), shop-receipt | 52 | 3453 | 88 |
 
 The three are tied on accuracy: the intervals overlap almost completely. They differ on speed, and MiniCPM5 is
-fastest per task. Its failures are all on one task, `ttl-cache`, which it passed 13 of 18 times across all rounds;
+fastest per task. Its failures are all on one task, `ttl-cache`, which it passed 5 of 9 times across all rounds;
 it passed every run of every other task. gpt-oss hit the step limit in 7 of 55 runs (most still passed) and made
 the most tool-call errors (50, against 8–10).
 
