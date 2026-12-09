@@ -205,6 +205,17 @@ class OllamaErrorTest(unittest.TestCase):
         self.assertIn("LOCALCODE_NUM_CTX", message)
 
 
+class RecommendationTest(unittest.TestCase):
+    def test_picks_are_labelled_with_their_use(self):
+        self.assertIn("fastest", localcode.recommendation("hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M", "x"))
+        self.assertIn("recommended: fast", localcode.recommendation("gpt-oss:20b", "x"))
+        self.assertIn("default", localcode.recommendation(localcode.DEFAULT_MODEL, localcode.DEFAULT_MODEL))
+
+    def test_best_fit_is_still_marked(self):
+        self.assertEqual(localcode.recommendation("gemma4:12b-it-qat", "gemma4:12b-it-qat"), "  · recommended")
+        self.assertEqual(localcode.recommendation("llama3:8b", "gemma4:12b-it-qat"), "")
+
+
 class FitsGpuTest(unittest.TestCase):
     def test_room_for_the_default_context(self):
         saved = localcode._gpu

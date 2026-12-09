@@ -2987,9 +2987,17 @@ def thinking_label(agent):
 
 # Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md.
 # gemma4:26b is a mixture of experts (about 4B parameters active per token), so it stays fast even when part of it
-# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely. On a 16 GB RTX
-# 5060 Ti it also passed the most tasks (32/33 against 27/33 for gpt-oss:20b, which is three times faster there).
+# runs on the CPU: on a 24 GB M2 (about 16 GB for the GPU) it beat every model that fits entirely.
 RECOMMENDED = [(14.5, DEFAULT_MODEL, 15), (0, "gemma4:12b-it-qat", 7)]
+
+
+# Models that /model marks as recommended, each for its own use. On a 16 GB RTX 5060 Ti at 64k, every layer on the GPU
+# and every task five times, the three tied on accuracy (52-53 of 55) and differed in speed and memory.
+PICKS = {
+    DEFAULT_MODEL: "the default; also best on Macs",
+    "gpt-oss:20b": "fast, uses the least context",
+    "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M": "fastest, about 11 GB",
+}
 
 
 def recommended_model():
@@ -3019,6 +3027,13 @@ def fits_gpu(size_bytes):
     return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 65536 <= budget
 
 
+def recommendation(name, best):
+    """The /model label for a recommended model: one of PICKS, or the best fit for this machine's GPU memory."""
+    if name in PICKS:
+        return f"  · recommended: {PICKS[name]}"
+    return "  · recommended" if name == best else ""
+
+
 def pick_model(current, chooser=pick):
     models = model_details()
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
@@ -3031,7 +3046,7 @@ def pick_model(current, chooser=pick):
     rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
             + ("  (current)" if m["name"] == current else "")
             + ("" if m["tools"] else "  · text fallback") + placement(m)
-            + ("  · recommended" if m["name"] == best else "") for m in models]
+            + recommendation(m["name"], best) for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
              "Choose your Ollama model · type a name, size, or capability to filter")

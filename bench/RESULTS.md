@@ -15,9 +15,11 @@ driver 620, Ollama 0.40.21 and each model's default thinking level.
 These runs use a 64k context, Ollama's default cache and `LOCALCODE_NUM_GPU=999`, so every layer is on the GPU. The
 display moved to a second card, which freed enough memory for gemma4:26b to fit entirely (15.8 GB).
 
-**`hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` is the fastest model found for 16 GB, at the same accuracy.** Over
-five runs of every task it passed 52/55 against 53/55 for both gemma4:26b and gpt-oss:20b, which is a tie, and took
-39 s a task against 83 s and 52 s. It uses about 11 GB at 64k and generates about 145 tok/s.
+**Three models are recommended for 16 GB, each for its own use.** Over five runs of every task they tied on
+accuracy: `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` passed 52/55 and gemma4:26b and gpt-oss:20b 53/55 each.
+MiniCPM5 is the fastest (39 s a task) and smallest (about 11 GB at 64k); gpt-oss:20b is fast (52 s) and uses the
+fewest tokens; gemma4:26b (83 s) stays the default because it also does best on Macs, where part of it runs on the
+CPU.
 
 Final round, harness linux-v5, every task three times:
 

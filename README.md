@@ -221,7 +221,15 @@ localcode -m <model> --direct-tools
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 
-The default is `gemma4:26b-a4b-it-qat` (`ollama pull gemma4:26b-a4b-it-qat`, about 15 GB). On a 24 GB M2 MacBook Air it passed every benchmark task twice (22/22), against 19/22 for `gpt-oss:20b`, the previous default. It's a mixture-of-experts model with about 4B parameters active per token, so it generates about 25 tok/s even though 40% of it runs on the CPU there. `gpt-oss:20b` finishes tasks faster and is a good second choice. On a 16 GB NVIDIA RTX 5060 Ti with a 64k context and every layer on the GPU (`LOCALCODE_NUM_GPU=999`), `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` did best: 32 of 33 runs at 47 s a task and about 145 tok/s, in about 11 GB. On the same card gemma4:26b passed 30/33 at 84 s and gpt-oss:20b 30/33 at 62 s. gemma4:26b only fits that card entirely when nothing else, such as the desktop, uses it; at 97% on the GPU it is 2.5 times slower. With less than about 14 GB of GPU memory, localcode recommends `gemma4:12b-it-qat`. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
+`/model` marks three recommended models, each for a different use. On a 16 GB NVIDIA RTX 5060 Ti, with a 64k context, every layer on the GPU (`LOCALCODE_NUM_GPU=999`) and every benchmark task run five times, they tied on accuracy and differed in speed and memory:
+
+| model | use it for | passed | time per task | memory at 64k |
+|---|---|---|---|---|
+| `gemma4:26b-a4b-it-qat` | the default; the best choice on Macs and when part of the model must run on the CPU | 53/55 | 83 s | about 15.8 GB |
+| `gpt-oss:20b` | fast and well tested; it uses the fewest tokens per task, so long sessions fill the context slowest | 53/55 | 52 s | about 13 GB |
+| `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` | the fastest, and the smallest, leaving the most room for other work | 52/55 | 39 s | about 11 GB |
+
+Install any of them with `ollama pull <model>`. gemma4:26b is a mixture-of-experts model with about 4B parameters active per token, so it stays usable when part of it runs on the CPU: on a 24 GB M2 MacBook Air it passed every task twice (22/22) at about 25 tok/s with 40% on the CPU, against 19/22 for gpt-oss:20b. On a 16 GB card it only fits entirely when nothing else, such as the desktop, uses that card; at 97% on the GPU it is 2.5 times slower. MiniCPM5's misses were all one detail: in the `ttl-cache` task its `delete()` reported success for expired keys. With less than about 14 GB of GPU memory, localcode recommends `gemma4:12b-it-qat` on first run. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
 
 On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes and processed
 prompts up to twice as fast in the benchmarks, with no change in pass rates. To turn it on, run
