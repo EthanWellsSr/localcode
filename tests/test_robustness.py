@@ -227,9 +227,10 @@ class RecommendationTest(unittest.TestCase):
 
 
 class FitsGpuTest(unittest.TestCase):
-    def test_room_for_the_default_context(self):
-        saved = localcode._gpu
+    def test_room_for_a_64k_context(self):
+        saved, saved_ctx = localcode._gpu, localcode.NUM_CTX
         try:
+            localcode.set_context(65536)
             localcode._gpu = (15.9, "16 GB NVIDIA GPU")
             self.assertTrue(localcode.fits_gpu(13 * 10**9))  # gpt-oss:20b fits a 16 GB card at 64k
             self.assertFalse(localcode.fits_gpu(15 * 10**9))  # gemma4:26b leaves a little on the CPU
@@ -237,3 +238,4 @@ class FitsGpuTest(unittest.TestCase):
             self.assertIsNone(localcode.fits_gpu(10**9))
         finally:
             localcode._gpu = saved
+            localcode.set_context(saved_ctx)

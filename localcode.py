@@ -52,12 +52,16 @@ if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
 DEFAULT_MODEL = "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M"
 VERSION = "1.6.0"
-NUM_CTX = int(os.environ.get("LOCALCODE_NUM_CTX", "65536"))
+# Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
+# set_context() changes it. MiniCPM5 at 128k runs entirely on a 16 GB RTX 5060 Ti (about 13 GB).
+DEFAULT_NUM_CTX = 131072
+NUM_CTX_OVERRIDE = int(os.environ["LOCALCODE_NUM_CTX"]) if os.environ.get("LOCALCODE_NUM_CTX", "").strip() else None
+NUM_CTX = NUM_CTX_OVERRIDE or DEFAULT_NUM_CTX
+CONTEXT_CHOICES = (32768, 65536, 131072)
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
 # Layers Ollama puts on the GPU. Ollama keeps a safety margin and may leave a model that nearly fits a few percent on the
 # CPU, which can cost most of its speed (gemma4:26b on a 16 GB RTX 5060 Ti: 43 tok/s at 97% GPU, 117 tok/s with 999).
 NUM_GPU = int(os.environ["LOCALCODE_NUM_GPU"]) if os.environ.get("LOCALCODE_NUM_GPU", "").strip() else None
-MAX_STEPS = 40
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
@@ -2166,18 +2170,30 @@ def unnamed_tool_call(text):
 
 
 # ---------------------------------------------------------------- history compaction
-# Agent.messages keeps the whole transcript; only the request sent to Ollama is compacted, without model calls.
+# When the next request would pass COMPACT_AT of the context window, the model summarizes the conversation so far and
+# the summary replaces it: Agent.messages becomes the system prompt, the current request, the summary and the most
+# recent tool steps. That happens once each time the window fills; Agent.earlier keeps what was replaced for /export
+# and /handoff. Sizes come from Ollama's own token counts, calibrated on each reply.
 
-BYTES_PER_TOKEN = 3  # rough; code and JSON run 3-4 bytes per token, so this errs toward compacting early
-COMPACT_AT, COMPACT_TO, MAX_PROMPT = 0.75, 0.60, 0.90  # shares of NUM_CTX: start, aim, refuse beyond
-KEEP_REQUESTS = 2  # most recent completed requests kept intact when they fit
-KEEP_EXCHANGES = 2  # most recent tool exchanges of the active request, never shortened
-RECAP_BUDGET = 4000  # chars of recap for all compacted requests
-SHORTEN_FIRST = {"bash", "search", "diff", "glob", "list_dir", "web_fetch"}
+COMPACT_AT = 0.85  # share of the context window
+KEEP_EXCHANGES = 2  # most recent tool steps of the current request, kept word for word
+SUMMARY_MAX_OUTPUT = 4096  # tokens for the summary reply
+START_BYTES_PER_TOKEN = 3.0  # until the first reply measures it; low, so an early estimate errs toward compacting
 CHANGING_TOOLS = ("write_file", "edit_file", "apply_files", "apply_patch")
 CHANGED = ("Wrote ", "Edited ", "Applied ", "Patched ")  # how a successful change result starts
-EARLIER_CONTEXT = ("Earlier conversation context. localcode recapped these finished requests to save space; "
-                   "the files may have changed since, so read them again before relying on details.\n")
+SUMMARY_PROMPT = (
+    "localcode: the conversation is about to outgrow your context window, so everything above will be replaced by a "
+    "summary that you write now. Write it for yourself, to carry on without the earlier messages. Include:\n"
+    "1. What the user asked for, in their words where it matters, and every constraint they gave.\n"
+    "2. What you have done so far: the files and functions you changed or created, and how.\n"
+    "3. What you learned that you still need: file paths, function names, line numbers, how the relevant code works, "
+    "and any exact text you were about to edit.\n"
+    "4. Commands you ran and their results that still matter (tests passing or failing, errors).\n"
+    "5. What is left to do, and your next step.\n"
+    "Be specific and complete, but don't repeat whole files. Reply with the summary only, in plain text; don't call "
+    "any tools.")
+SUMMARY_INTRO = ("Summary of the conversation so far, which you wrote when the context window filled up. The earlier "
+                 "messages were replaced by it. Files may have changed since; read them again before editing.\n\n")
 
 
 def with_context(message):
@@ -2269,20 +2285,39 @@ def recap_request(segment):
     return line
 
 
-def shortened_result(message, name, args):
-    """A tool result cut to its essentials, in the same role and marked so the model can ask again."""
-    content = message.get("content", "")
-    prefix = ""
-    if message.get("role") == "user":
-        prefix, content = content.split("\n", 1) if "\n" in content else (content, "")
-        prefix += "\n"
-    label = {"bash": "$ " + str(args.get("command", "")), "search": "query " + json.dumps(args.get("query", "")),
-             "web_fetch": str(args.get("url", "")), "glob": "pattern " + str(args.get("pattern", ""))}.get(name, "")
-    label = label or ", ".join(call_paths(name, args))
-    body = content if len(content) <= 600 else (content[:300] + "\n…\n" + content[-200:] if name == "bash"
-                                                 else content[:400] + "\n…")
-    note = f"[Shortened by localcode to save context; call {name} again for the full output.]"
-    return {**message, "content": prefix + note + (f"\n{excerpt(label, 200)}" if label.strip() else "") + "\n" + body}
+def payload_bytes(messages):
+    """The size of a chat request as localcode measures it, for converting to tokens: messages and tool schemas."""
+    return sum(message_size(with_context(m)) for m in messages) + len(json.dumps(TOOL_SCHEMAS))
+
+
+def is_summary(message):
+    return message.get("role") == "user" and str(message.get("content", "")).startswith(SUMMARY_INTRO)
+
+
+def compacted_history(messages, request_start, summary, keep=KEEP_EXCHANGES):
+    """The history after compaction: the system prompt, the current request and the summary, then the most recent
+    tool steps (keep of them) word for word. When the current request has no earlier steps to replace (compaction at
+    its start), the summary comes before the request instead. request_start is the current request's message."""
+    system = messages[0]
+    start = next((i for i, m in enumerate(messages) if m is request_start), None)
+    note = {"role": "user", "content": SUMMARY_INTRO + summary.strip()}
+    if start is None:
+        return [system, note]
+    # A plan-mode note sent just before the request belongs to it.
+    if start > 1 and messages[start - 1].get("role") == "system":
+        start -= 1
+    active = messages[start:]
+    request_index = next(i for i, m in enumerate(active) if m is request_start)
+    exchanges = tool_exchanges(active)
+    if len(exchanges) <= keep:
+        return [system, note, *active]
+    keep_from = exchanges[-keep][0] if keep else len(active)
+    return [system, *active[:request_index + 1], note, *active[keep_from:]]
+
+
+def live_speed(tokens, seconds):
+    """Tokens per second while a reply streams; None until there is enough to measure."""
+    return tokens / seconds if tokens >= 2 and seconds >= 0.2 else None
 
 
 class Agent:
@@ -2294,6 +2329,7 @@ class Agent:
         self.checks = checks
         self.stop_on_pass = stop_on_pass
         self.show_stats = True
+        self.on_status = None  # set by the full-window interface to redraw its status line
         self.placement_checked = None  # the model whose GPU/CPU placement was last checked
         self.reset()
 
@@ -2305,94 +2341,87 @@ class Agent:
         self.ctx_used, self.last_speed = 0, 0.0
         self.edited = False
         self.request_starts = []  # the user message that starts each request, for compaction
-        self.compaction = (0, 0)  # (recapped requests, shortened results) last reported
+        self.earlier = []  # messages replaced by compaction summaries, oldest first, for /export and /handoff
+        self.bytes_per_token = None  # measured from Ollama's token count for the last request
 
     def reset_instructions(self):
         """Rebuild the system prompt (after AGENTS.md changed) without clearing the conversation."""
         prompt, self.instructions = system_prompt(self.tools.root)
         self.messages[0] = {"role": "system", "content": prompt}
 
-    def compact(self, messages, extra=0):
-        """Shrink the request toward COMPACT_TO of the context window once it passes COMPACT_AT.
+    def estimate_tokens(self, messages):
+        """Tokens a request with these messages would take, from Ollama's count for the last one."""
+        return round(payload_bytes(messages) / (self.bytes_per_token or START_BYTES_PER_TOKEN))
 
-        messages[0] is the system prompt. Finished requests are recapped first, oldest first; then older tool
-        output of the active request is shortened. Returns (messages, recapped requests, shortened results);
-        the list is new when anything changed and self.messages is never modified.
-        """
-        limit = NUM_CTX * BYTES_PER_TOKEN
-        total = extra + sum(message_size(m) for m in messages)
-        if total <= COMPACT_AT * limit:
-            return messages, 0, 0
-        target = COMPACT_TO * limit
-        starts = {id(m) for m in self.request_starts}
-        bounds = [i for i, m in enumerate(messages) if i and id(m) in starts] or [1]
-        # A plan-mode note sent just before a request belongs to that request.
-        bounds = [i - 1 if i > 1 and messages[i - 1].get("role") == "system"
-                  and messages[i - 1].get("content") in (PLAN_NOTE, PLAN_OFF_NOTE) else i for i in bounds]
-        head, active = messages[1:bounds[0]], list(messages[bounds[-1]:])
-        segments = [messages[a:b] for a, b in zip(bounds, bounds[1:])]
+    def compact(self, messages):
+        """Have the model summarize the conversation when the next request would pass COMPACT_AT of the window.
 
-        def build(recapped):
-            lines = [recap_request(segment) for segment in segments[:recapped]]
-            omitted = 0
-            while len(lines) > 1 and sum(len(line) + 1 for line in lines) > RECAP_BUDGET:
-                lines.pop(0)
-                omitted += 1
-            if omitted:
-                lines.insert(0, f"- ({omitted} earlier requests not shown)")
-            recap = [{"role": "system", "content": EARLIER_CONTEXT + "\n".join(lines)}] if lines else []
-            return [messages[0], *recap, *head, *(m for segment in segments[recapped:] for m in segment), *active]
-
-        # 1. Finished requests, oldest first; the most recent ones stay intact when the rest make enough room.
-        recapped, current = 0, messages
-        while total > target and recapped < len(segments):
-            recapped += 1
-            current = build(recapped)
-            total = extra + sum(message_size(m) for m in current)
-
-        # 2. Older tool output of the active request: shell, search and diff results first, then earlier reads of
-        # files that were read again, then other results. The latest read of each file and the most recent
-        # exchanges stay intact, and so do user messages such as the prompt and verification failures.
-        shortened = 0
-        if total > target:
-            exchanges = tool_exchanges(active)
-            latest = {}
-            for _, results in exchanges:
-                for index, name, args in results:
-                    if name in ("read_file", "read_files"):
-                        for path in call_paths(name, args):
-                            latest[path] = index
-            older = [item for _, results in exchanges[:-KEEP_EXCHANGES] for item in results]
-            protected = set(latest.values())
-            candidates = ([item for item in older if item[1] in SHORTEN_FIRST]
-                          + [item for item in older if item[1] not in SHORTEN_FIRST and item[0] not in protected])
-            current = list(current)  # edited in place below; never the caller's list
-            offset = len(current) - len(active)
-            for index, name, args in candidates:
-                if total <= target:
+        messages is what is about to be sent (self.messages, maybe with a retry prompt). The summary replaces the
+        history in self.messages, so this happens once each time the window fills. Returns the messages to send:
+        unchanged when there was nothing to do. Raises ContextTooLarge when even the compacted request doesn't fit."""
+        limit = COMPACT_AT * NUM_CTX
+        before = self.estimate_tokens(messages)
+        if before <= limit:
+            return messages
+        extra = messages[len(self.messages):]  # a retry prompt, sent with this request only
+        request_start = self.request_starts[-1] if self.request_starts else None
+        candidate = compacted_history(self.messages, request_start, "")
+        if len(candidate) < len(self.messages):
+            summary = self.summarize()
+            # Keep fewer recent steps word for word when they alone would fill most of the window, so the next
+            # step doesn't need compacting again right away.
+            for keep in range(KEEP_EXCHANGES, -1, -1):
+                replaced = compacted_history(self.messages, request_start, summary, keep)
+                if self.estimate_tokens(replaced + extra) <= limit / 2:
                     break
-                if len(active[index].get("content", "")) <= 600:
-                    continue
-                short = shortened_result(active[index], name, args)
-                total += message_size(short) - message_size(active[index])
-                active[index] = current[offset + index] = short
-                shortened += 1
-            for start, _ in exchanges[:-KEEP_EXCHANGES]:  # reasoning from older steps goes last
-                if total <= target:
-                    break
-                if active[start].get("thinking"):
-                    lean = {k: v for k, v in active[start].items() if k != "thinking"}
-                    total += message_size(lean) - message_size(active[start])
-                    active[start] = current[offset + start] = lean
-
-        # 3. What is left is the current work; refuse rather than let Ollama silently drop part of it.
-        if total > MAX_PROMPT * limit:
+            self.earlier = self.history()
+            self.messages = replaced
+            after = self.estimate_tokens(self.messages + extra)
+            self.ctx_used = after
+            print(dim(f"  └ compacted the conversation: the model summarized it "
+                      f"({fmt_tokens(before)} → {fmt_tokens(after)} tokens)"))
+            trace("compact", before=before, after=after, summary=summary)
+            self.status_changed()
+            messages = self.messages + extra
+        # What is left is the current work; refuse rather than let Ollama silently drop part of it.
+        needed = self.estimate_tokens(messages)
+        if needed > NUM_CTX - min(MAX_OUTPUT, NUM_CTX // 8):
             raise ContextTooLarge(
-                f"This request needs about {total // BYTES_PER_TOKEN:,} tokens even after compacting earlier history, "
-                f"over the {int(MAX_PROMPT * NUM_CTX):,}-token limit ({MAX_PROMPT:.0%} of the {NUM_CTX:,}-token "
-                "context, leaving room for the reply). Ask for a narrower change or for less source at once, or "
-                "/clear to start over. The conversation is kept for /export.")
-        return current, recapped, shortened
+                f"This request needs about {needed:,} tokens even after compacting the conversation, more than the "
+                f"{NUM_CTX:,}-token context leaves after room for the reply. Ask for a narrower change or for less "
+                "source at once, choose a larger context with /model, or /clear to start over. The conversation is "
+                "kept for /export.")
+        return messages
+
+    def history(self):
+        """The whole conversation in order, without the system prompt or compaction summaries: what compaction
+        replaced, then the current messages. For /export and /handoff."""
+        earlier = {id(m) for m in self.earlier}
+        return self.earlier + [m for m in self.messages[1:] if id(m) not in earlier and not is_summary(m)]
+
+    def summarize(self):
+        """One model call, without tools, that summarizes the conversation so far. Returns the summary text."""
+        messages = [with_context(m) for m in self.messages] + [{"role": "user", "content": SUMMARY_PROMPT}]
+        payload = {"model": self.model, "messages": messages, "stream": False,
+                   "options": {"num_ctx": NUM_CTX, "num_predict": SUMMARY_MAX_OUTPUT}}
+        if NUM_GPU is not None:
+            payload["options"]["num_gpu"] = NUM_GPU
+        if self.think:
+            payload["think"] = False  # the model offers thinking levels, so it can be turned off
+        spinner = Spinner("summarizing the conversation to free up context")
+        try:
+            reply = ollama("/api/chat", payload)
+        finally:
+            spinner.stop()
+        summary = (reply.get("message", {}).get("content") or "").strip()
+        if not summary:
+            raise RuntimeError("the model returned an empty summary when compacting the conversation")
+        return summary
+
+    def status_changed(self):
+        """Tell the full-window interface that context use or speed changed, so it redraws the status line."""
+        if self.on_status:
+            self.on_status()
 
     def chat_once(self, retry_prompt=None, after_read=False, hold_reply=False):
         """Stream one assistant turn. Returns (content, tool_calls, native)."""
@@ -2402,13 +2431,8 @@ class Agent:
         messages = self.messages
         if retry_prompt:
             messages = messages + [{"role": "user", "content": retry_prompt}]
-        extra = len(json.dumps(TOOL_SCHEMAS)) + (len(json.dumps(DIRECT_TOOL_FORMAT)) if constrain else 0) + 200
-        messages, recapped, shortened = self.compact(messages, extra)
-        if (recapped or shortened) and (recapped, shortened) != self.compaction:
-            parts = ([f"recapped {recapped} earlier request" + ("s" if recapped > 1 else "")] if recapped else []) \
-                + ([f"shortened {shortened} older tool result" + ("s" if shortened > 1 else "")] if shortened else [])
-            print(dim(f"  └ compacted history to fit the context: {' and '.join(parts)}"))
-        self.compaction = (recapped, shortened)
+        messages = self.compact(messages)
+        sent_bytes = payload_bytes(messages)
         messages = [with_context(m) for m in messages]
         payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
                    "stream": True, "options": {"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT}}
@@ -2437,6 +2461,12 @@ class Agent:
                 raise
             chunks = iter([{"error": str(error)}])
         generated, checked = 0, 0
+        # Live context use and speed for the status line until Ollama's exact numbers arrive with the last chunk:
+        # the prompt's estimated size, then one token per streamed chunk.
+        prompt_estimate = round(sent_bytes / (self.bytes_per_token or START_BYTES_PER_TOKEN))
+        self.ctx_used = prompt_estimate
+        self.status_changed()
+        streamed, first_token, last_redraw = 0, None, 0.0
         try:
             for chunk in chunks:
                 if "error" in chunk:
@@ -2454,6 +2484,18 @@ class Agent:
                     break
                 msg = chunk.get("message", {})
                 generated += len(msg.get("thinking") or "") + len(msg.get("content") or "")
+                if msg.get("thinking") or msg.get("content") or msg.get("tool_calls"):
+                    now = time.monotonic()
+                    if first_token is None:
+                        first_token = now
+                    streamed += 1
+                    if now - last_redraw >= 0.5:
+                        last_redraw = now
+                        self.ctx_used = prompt_estimate + streamed
+                        speed = live_speed(streamed, now - first_token)
+                        if speed:
+                            self.last_speed = speed
+                        self.status_changed()
                 if generated - checked > 400:
                     checked = generated
                     if runaway(thinking + (msg.get("thinking") or "")) or runaway(
@@ -2540,10 +2582,15 @@ class Agent:
                              "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "
                                                            f"with LOCALCODE_NUM_CTX={NUM_CTX // 2}."))
                 trace("placement", gpu_share=round(share, 3))
+        if stats.get("prompt_eval_count"):
+            # Ollama counts the whole prompt, cached part included, so this calibrates the size estimates.
+            self.bytes_per_token = sent_bytes / stats["prompt_eval_count"]
         if stats.get("eval_count"):
             secs = stats.get("eval_duration", 1) / 1e9
             self.ctx_used = stats.get("prompt_eval_count", 0) + stats["eval_count"]
             self.last_speed = stats["eval_count"] / secs
+        self.status_changed()
+        if stats.get("eval_count"):
             if self.show_stats:
                 print(dim(f"  [{stats['eval_count']} tok, {self.last_speed:.1f} tok/s, ctx ~{self.ctx_used}/{NUM_CTX}]"))
         return content, tool_calls, native
@@ -2631,7 +2678,7 @@ class Agent:
         repairing = False
         stop_on_pass = self.stop_on_pass and self.checks and not self.tools.plan
         checked_failures = None
-        for _ in range(MAX_STEPS):
+        while True:  # ends with an answer, a stop or a detected loop; the user can always press Ctrl-C
             model = self.model
             verify = bool(self.checks and (changed or stop_on_pass) and not self.tools.plan)
             try:
@@ -2809,11 +2856,6 @@ class Agent:
                 print(yellow("Stopped: the model kept repeating the same tool call."))
                 trace("end", status="looping")
                 return False
-        print(yellow(f"Stopped after {MAX_STEPS} steps."))
-        trace("end", status="max_steps")
-        if self.checks and changed and not self.tools.plan:
-            print(yellow("Verification did not complete."))
-        return False
 
 
 # ---------------------------------------------------------------- REPL
@@ -2979,6 +3021,63 @@ def pick_thinking(model, current, options, default=None, chooser=pick):
     i = chooser(rows, choices.index(current) if current in choices else 0,
                 f"Thinking level for {model} · Esc keeps the current one")
     return (False, current) if i is None else (True, choices[i])
+
+
+def model_max_context(model):
+    """The longest context the model was trained for, as Ollama reports it, or None."""
+    try:
+        info = ollama("/api/show", {"model": model}).get("model_info", {})
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    lengths = [v for k, v in info.items() if k.endswith(".context_length") and isinstance(v, int) and v > 0]
+    return max(lengths) if lengths else None
+
+
+def context_options(max_ctx):
+    """The context sizes /model offers: the usual ones the model supports, plus its own maximum."""
+    options = [n for n in CONTEXT_CHOICES if not max_ctx or n <= max_ctx]
+    if max_ctx and max_ctx not in options:
+        options.append(max_ctx)
+    return options
+
+
+def context_for(model, max_ctx=None):
+    """The context size to use with a model: LOCALCODE_NUM_CTX, else the one picked for it, else the default
+    (at most the model's maximum)."""
+    if NUM_CTX_OVERRIDE:
+        return NUM_CTX_OVERRIDE
+    saved = load_state().get("context", {}).get(model)
+    if isinstance(saved, int) and saved > 0:
+        return saved
+    return min(DEFAULT_NUM_CTX, max_ctx) if max_ctx else DEFAULT_NUM_CTX
+
+
+def set_context(size):
+    global NUM_CTX
+    NUM_CTX = size
+
+
+def save_context(model, size):
+    sizes = {k: v for k, v in load_state().get("context", {}).items() if k != model}
+    save_state(context={**sizes, model: size})
+
+
+def context_label(size):
+    return f"{size // 1024}k" if size % 1024 == 0 else f"{size:,}"
+
+
+def pick_context(model, current, max_ctx, chooser=pick):
+    """Choose a context size for a model. Returns the size, or None to keep the current one."""
+    options = context_options(max_ctx)
+    if current not in options:
+        options = sorted(options + [current])
+    rows = [f"{context_label(n)} tokens" + ("  · model maximum" if n == max_ctx else "")
+            + ("  · default" if n == min(DEFAULT_NUM_CTX, max_ctx or DEFAULT_NUM_CTX) else "")
+            + ("  (current)" if n == current else "") for n in options]
+    i = chooser(rows, options.index(current),
+                f"Context window for {model} · larger holds more of the conversation but needs more GPU memory · "
+                "Esc keeps the current one")
+    return None if i is None else options[i]
 
 
 def thinking_label(agent):
@@ -3251,8 +3350,9 @@ def git_facts(root):
 def handoff_facts(agent):
     """What localcode knows about the session without asking the model: requests, outcomes, files and Git."""
     facts = [f"Date: {time.strftime('%Y-%m-%d %H:%M')}", f"Model: {agent.model}", f"Project: {agent.tools.root}"]
-    starts = [i for i, m in enumerate(agent.messages) if any(m is s for s in agent.request_starts)]
-    recaps = [recap_request(agent.messages[a:b]) for a, b in zip(starts, starts[1:] + [len(agent.messages)])]
+    history = agent.history()
+    starts = [i for i, m in enumerate(history) if any(m is s for s in agent.request_starts)]
+    recaps = [recap_request(history[a:b]) for a, b in zip(starts, starts[1:] + [len(history)])]
     if len(recaps) > 15:
         recaps = [f"- ({len(recaps) - 15} earlier requests not shown)"] + recaps[-15:]
     facts.append("Requests this session:\n" + ("\n".join(recaps) if recaps else "  (none yet)"))
@@ -3375,7 +3475,7 @@ def show_status(agent):
 def conversation_markdown(agent):
     """Export visible conversation only, excluding system prompts and tool output."""
     parts = ["# localcode conversation", f"Model: {agent.model}\nWorkspace: {agent.tools.root}"]
-    for message in agent.messages:
+    for message in agent.history():
         role, content = message.get("role"), message.get("content", "")
         if role not in ("user", "assistant") or not content:
             continue
@@ -3853,6 +3953,12 @@ class Screen:
         if a.last_speed and self.w >= 60:
             parts.append(f"{a.last_speed:.1f} tok/s")
         return "  " + dim(" · ").join(parts)
+
+    def draw_status(self):
+        """Redraw only the status and hint rows, for live context and speed while the model works."""
+        with self.lock:
+            if self.active and not self.choosing:
+                self.draw_frame()
 
     def hint_text(self):
         if self.reading and getattr(self, "buf", None) and self.buf[0] == "!":
@@ -4503,6 +4609,7 @@ def main():
         agent.think = args.think
     elif not args.think:
         agent.think = saved_thinking(model, options)
+    set_context(context_for(model, model_max_context(model)))
 
     if args.prompt:
         try:
@@ -4517,6 +4624,8 @@ def main():
     try:
         screen.start()
         agent.show_stats = not screen.active  # the status line shows them instead
+        if screen.active:
+            agent.on_status = screen.draw_status
         if not screen.active:
             setup_readline()  # plain-prompt fallback: readline's editing and history
             print(bold("localcode") + dim(f" v{VERSION}  {agent.model}  ·  {tools.root}  ·  /help for commands"))
@@ -4593,10 +4702,21 @@ def main():
                             if chosen:
                                 agent.think = think
                                 save_thinking(name, think)
+                        max_ctx = model_max_context(name)
+                        set_context(context_for(name, max_ctx))
+                        if not rest.strip() and not NUM_CTX_OVERRIDE:
+                            size = pick_context(name, NUM_CTX, max_ctx, chooser=chooser)
+                            if size:
+                                set_context(size)
+                                save_context(name, size)
+                        agent.bytes_per_token = None  # another model counts tokens differently
                         if screen.active:
                             screen.draw_header()
+                            screen.draw_frame()
                         print(dim("Model: ") + bold(agent.model) + dim(
-                            f" · thinking: {thinking_label(agent)}" if options else " · no thinking levels to choose"))
+                            f" · thinking: {thinking_label(agent)}" if options else " · no thinking levels to choose")
+                            + dim(f" · context: {context_label(NUM_CTX)} tokens"
+                                  + (" (LOCALCODE_NUM_CTX)" if NUM_CTX_OVERRIDE else "")))
                     elif cmd == "/yolo":
                         tools.auto_approve, tools.auto = not tools.auto_approve, False
                         print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))

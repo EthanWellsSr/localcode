@@ -139,7 +139,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 
 | Command | |
 | --- | --- |
-| `/model` | Open the model picker, then the thinking level when the model has one; `/model <name> [level]` switches straight to one |
+| `/model` | Open the model picker, then the thinking level when the model has one, then the context window; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS, the system clipboard on Windows) |
@@ -185,14 +185,16 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | Env var | Default |
 | --- | --- |
 | `LOCALCODE_MODEL` | the last model you picked, else `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` |
-| `LOCALCODE_NUM_CTX` | `65536` |
+| `LOCALCODE_NUM_CTX` | the size picked in `/model` for that model, else `131072` (128k, or the model's maximum if smaller); setting it overrides the picker |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_NUM_GPU` | Ollama's choice; `999` puts every layer of the model on the GPU (see Model notes) |
 | `LOCALCODE_SHOW_THINKING` | off; `1` prints reasoning models' thinking in full |
 | `LOCALCODE_MAX_OUTPUT` | `12288` tokens per reply, thinking included |
 | `LOCALCODE_VERIFY_NUDGE` | on; `0` stops asking the model to test its changes before finishing |
 
-When a conversation nears the context window (about 75% of `LOCALCODE_NUM_CTX`, estimated from its size), localcode shrinks what it sends to the model, with no extra model calls: earlier finished requests become a short recap of what was asked, how it ended and which files changed, and then older shell, search and diff results in the current request are shortened. The current prompt, check failures, the latest read of each file and the two most recent tool steps are kept whole. A short notice says when this happens. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/copy` still see the whole conversation.
+`/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model. MiniCPM5 at 128k runs entirely on a 16 GB RTX 5060 Ti, in about 13 GB.
+
+When the next request would pass 85% of the context window, the model writes a summary of the conversation so far (what you asked, what it changed, what it learned about the code, what's left) and the summary replaces the earlier messages; your current request and its two most recent tool steps stay word for word. This happens once each time the window fills, with a one-line notice, and the work carries on. Sizes come from Ollama's own token counts. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/handoff` still see the whole conversation. There is no limit on the number of steps in a task; localcode stops a model that keeps repeating the same tool call, and Ctrl-C stops a task at any time.
 
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 

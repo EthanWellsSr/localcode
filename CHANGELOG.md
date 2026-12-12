@@ -4,6 +4,10 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 
 ## Unreleased
 
+- Compaction is now done by the model: when the next request would pass 85% of the context window, the model summarizes the conversation so far and the summary replaces it, keeping the current request and its two most recent tool steps word for word. It happens once each time the window fills, not on every step, so Ollama's prompt cache stays valid. Sizes come from Ollama's token counts instead of a fixed 3 bytes per token, which compacted at about a third of the window. The old mechanical compaction (recaps and shortened tool results) is gone.
+- No step limit: a task no longer stops after 40 steps. Repeated tool calls are still caught, and Ctrl-C stops a task.
+- `/model` asks for the context window after the model: 32k, 64k, 128k or the model's maximum, saved per model. The default is now 128k (`LOCALCODE_NUM_CTX` still overrides it). MiniCPM5 at 128k fits a 16 GB RTX 5060 Ti; gpt-oss:20b at 128k puts about 10% on the CPU, so pick 64k for it there.
+- The status line's context use and speed update live while the model replies, and after compaction.
 - The default model is now `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M`: on a 16 GB RTX 5060 Ti it matched gemma4:26b and gpt-oss:20b on accuracy (52 against 53 of 55) and finished tasks fastest (39 s against 83 and 52), in about 11 GB. `gemma4:26b-a4b-it-qat` remains the pick for Macs, where it passed every task twice (22/22) against 19/22 for `gpt-oss:20b`. The first run offers the recommended model for your GPU memory, and `/model` marks which models fit the GPU. See `bench/RESULTS.md`.
 - `read_file` reads a function, class or method by name (`symbol`), in one file or anywhere in the project. The repository map lists definitions with line numbers, ranks files by the request, and travels with the request so Ollama's prompt cache stays valid.
 - Edits that differ only in indentation, trailing spaces, copied line-number prefixes or separator spaces are matched; a miss shows the closest lines. Unified diffs and `*** Begin Patch` blocks are applied.
@@ -15,7 +19,6 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - Warn when a model runs partly on the CPU; show Ollama's error message, with a hint when a model doesn't fit in memory.
 - Add `/init` to write an `AGENTS.md` for a project, and show a `!` prompt in shell mode.
 - `/model` marks three recommended models with what each is best for: MiniCPM5 (the default, fastest, about 11 GB), `gpt-oss:20b` (fast, least context) and `gemma4:26b-a4b-it-qat` (Macs, and partly on the CPU). On an NVIDIA RTX 5060 Ti 16 GB at a 64k context with every layer on the GPU, the three tied on accuracy over five runs of every task (52-53 of 55) at 39-83 s a task. `LOCALCODE_NUM_GPU=999` puts every layer on the GPU, and localcode suggests it when a model is just short of fitting. The README explains Ollama's quantized context cache. See `bench/RESULTS.md`.
-- The default context is now 64k tokens (`LOCALCODE_NUM_CTX=65536`), up from 32k: on a 16 GB NVIDIA card gpt-oss:20b still runs entirely on the GPU and neither recommended model got slower. Set `LOCALCODE_NUM_CTX=32768` for the old size.
 - Malformed tool calls that Ollama rejects are asked for again or repaired instead of ending the task: Gemma 4's own parser errors, and words written before a call's arguments.
 - A reply that is raw tool-call markup Ollama didn't parse is asked for again instead of being taken as the answer.
 - `write_file` and `apply_files` take off `read_file` line numbers copied into whole-file content.
