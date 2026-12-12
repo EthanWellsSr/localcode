@@ -2051,10 +2051,11 @@ def close_json(text):
     return text + ('"' if in_string else "") + "".join(reversed(stack))
 
 
-# Errors from Ollama's own tool-call parsers, such as "error parsing tool call: ...", or Gemma 4's "expected '{' in
-# tool call" and 'invalid arguments in call to tool "edit_file": ...': the model wrote a malformed call, which is
-# worth asking for again rather than ending the turn.
-TOOL_CALL_ERROR = re.compile(r"\btool call\b|\bcall to tool\b", re.I)
+# Errors from Ollama's own tool-call parsers, such as "error parsing tool call: ...", Gemma 4's "expected '{' in
+# tool call" and 'invalid arguments in call to tool "edit_file": ...', or the XML parser's "XML syntax error on
+# line 8: unexpected EOF" (Qwen 3.5): the model wrote a malformed call, which is worth asking for again rather than
+# ending the turn.
+TOOL_CALL_ERROR = re.compile(r"\btool call\b|\bcall to tool\b|\bXML syntax error\b", re.I)
 TOOL_PARSE_ERROR = re.compile(r"error parsing tool call: raw='(?P<raw>.*)', err=(?P<err>[^\n]*)$", re.S)
 
 
@@ -2406,17 +2407,22 @@ class Agent:
                    "options": {"num_ctx": NUM_CTX, "num_predict": SUMMARY_MAX_OUTPUT}}
         if NUM_GPU is not None:
             payload["options"]["num_gpu"] = NUM_GPU
-        if self.think:
-            payload["think"] = False  # the model offers thinking levels, so it can be turned off
+        # Thinking would spend the summary's output budget, and a model thinks by default even with no level
+        # saved: turn it off when the model allows that, else use its lowest effort.
+        levels, _ = thinking_options(self.model)
+        if levels:
+            payload["think"] = False if "off" in levels else think_value(levels[0])
         spinner = Spinner("summarizing the conversation to free up context")
         try:
-            reply = ollama("/api/chat", payload)
+            for attempt in range(2):  # a second try with twice the room before giving up
+                reply = ollama("/api/chat", payload)
+                summary = (reply.get("message", {}).get("content") or "").strip()
+                if summary:
+                    return summary
+                payload["options"]["num_predict"] = SUMMARY_MAX_OUTPUT * 2
         finally:
             spinner.stop()
-        summary = (reply.get("message", {}).get("content") or "").strip()
-        if not summary:
-            raise RuntimeError("the model returned an empty summary when compacting the conversation")
-        return summary
+        raise RuntimeError("the model returned an empty summary twice when compacting the conversation")
 
     def status_changed(self):
         """Tell the full-window interface that context use or speed changed, so it redraws the status line."""

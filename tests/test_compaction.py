@@ -37,6 +37,19 @@ class CountingOllama:
         return iter([reply, {"done": True, "eval_count": 5, "eval_duration": 10**9, "prompt_eval_count": tokens}])
 
 
+class ThinkingSummaryOllama(CountingOllama):
+    """A thinking model: /api/show reports on/off levels, and the first summary comes back empty."""
+
+    def __call__(self, path, payload=None, stream=False):
+        if path == "/api/show":
+            return {"thinking": {"values": [True, False], "default": True}}
+        if path == "/api/chat" and not stream and self.summaries == 0:
+            self.payloads.append(payload)
+            self.summaries += 1
+            return {"message": {"content": "", "thinking": "..." * 100}, "prompt_eval_count": 10, "eval_count": 4096}
+        return super().__call__(path, payload, stream)
+
+
 class CompactionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -58,6 +71,18 @@ class CompactionTest(unittest.TestCase):
         with redirect_stdout(out):
             result = agent.run(text)
         return result, out.getvalue()
+
+    def test_summary_turns_thinking_off_and_retries_an_empty_one(self):
+        fake = localcode.ollama = ThinkingSummaryOllama([
+            *[call("bash", command=f"cat {name}.txt") for name in "abcdef"], "done"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))  # no thinking level saved: the model's default
+        result, output = self.run_agent(agent, "read the six files")
+        self.assertIsNone(result)
+        summary_requests = [p for p in fake.payloads if not p["stream"]]
+        self.assertEqual(len(summary_requests), 2)
+        self.assertTrue(all(p["think"] is False for p in summary_requests))
+        self.assertEqual(summary_requests[1]["options"]["num_predict"], 2 * localcode.SUMMARY_MAX_OUTPUT)
+        self.assertIn("compacted the conversation", output)
 
     def test_summary_replaces_the_history_once(self):
         fake = localcode.ollama = CountingOllama([

@@ -8,6 +8,8 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - No step limit: a task no longer stops after 40 steps. Repeated tool calls are still caught, and Ctrl-C stops a task.
 - `/model` asks for the context window after the model: 32k, 64k, 128k or the model's maximum, saved per model. The default is now 128k (`LOCALCODE_NUM_CTX` still overrides it).
 - The status line's context use and speed update live while the model replies, and after compaction.
+- Compaction turns the model's thinking off (or to its lowest effort) for the summary, and retries once with twice the room if the summary comes back empty, instead of ending the task.
+- Ollama's XML tool-call parser errors ("XML syntax error ... unexpected EOF", seen with Qwen 3.5) are asked for again instead of ending the task.
 - The default model is now `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M`. The first run offers the recommended model for your GPU memory, and `/model` marks which models fit the GPU.
 - `read_file` reads a function, class or method by name (`symbol`), in one file or anywhere in the project. The repository map lists definitions with line numbers, ranks files by the request, and travels with the request so Ollama's prompt cache stays valid.
 - Edits that differ only in indentation, trailing spaces, copied line-number prefixes or separator spaces are matched; a miss shows the closest lines. Unified diffs and `*** Begin Patch` blocks are applied.

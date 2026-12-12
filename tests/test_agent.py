@@ -110,6 +110,13 @@ class AgentTest(unittest.TestCase):
         self.assertIsNone(self.run_agent(agent, "change total"))
         self.assertIn("could not be parsed", fake.payloads[1]["messages"][-1]["content"])
 
+    def test_xml_tool_call_parser_error_is_resent(self):
+        # qwen3.5 writes XML-style calls; Ollama's parser reported a cut-off one this way, which ended the task.
+        fake = localcode.ollama = FakeOllama([{"error": "XML syntax error on line 8: unexpected EOF"}, "answer"])
+        agent = Agent("m", Tools(self.root, auto_approve=True))
+        self.assertIsNone(self.run_agent(agent, "change total"))
+        self.assertIn("XML syntax error", fake.payloads[1]["messages"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
