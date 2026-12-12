@@ -207,7 +207,7 @@ class OllamaErrorTest(unittest.TestCase):
 
 class RecommendationTest(unittest.TestCase):
     def test_picks_are_labelled_with_their_use(self):
-        self.assertIn("Macs", localcode.recommendation("gemma4:26b-a4b-it-qat", "x"))
+        self.assertIn("partly on the CPU", localcode.recommendation("gemma4:26b-a4b-it-qat", "x"))
         self.assertIn("recommended: fast", localcode.recommendation("gpt-oss:20b", "x"))
         self.assertIn("default", localcode.recommendation(localcode.DEFAULT_MODEL, localcode.DEFAULT_MODEL))
 

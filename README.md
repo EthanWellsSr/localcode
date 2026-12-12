@@ -192,7 +192,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | `LOCALCODE_MAX_OUTPUT` | `12288` tokens per reply, thinking included |
 | `LOCALCODE_VERIFY_NUDGE` | on; `0` stops asking the model to test its changes before finishing |
 
-`/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model. MiniCPM5 at 128k runs entirely on a 16 GB RTX 5060 Ti, in about 13 GB.
+`/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model.
 
 When the next request would pass 85% of the context window, the model writes a summary of the conversation so far (what you asked, what it changed, what it learned about the code, what's left) and the summary replaces the earlier messages; your current request and its two most recent tool steps stay word for word. This happens once each time the window fills, with a one-line notice, and the work carries on. Sizes come from Ollama's own token counts. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/handoff` still see the whole conversation. There is no limit on the number of steps in a task; localcode stops a model that keeps repeating the same tool call, and Ctrl-C stops a task at any time.
 
@@ -223,18 +223,18 @@ localcode -m <model> --direct-tools
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 
-`/model` marks three recommended models, each for a different use. On a 16 GB NVIDIA RTX 5060 Ti, with a 64k context, every layer on the GPU (`LOCALCODE_NUM_GPU=999`) and every benchmark task run five times, they tied on accuracy and differed in speed and memory:
+`/model` marks three recommended models, each for a different use:
 
-| model | use it for | passed | time per task | memory at 64k |
-|---|---|---|---|---|
-| `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` | the default: the fastest and the smallest, leaving the most room for other work | 52/55 | 39 s | about 11 GB |
-| `gpt-oss:20b` | fast and well tested; it uses the fewest tokens per task, so long sessions fill the context slowest | 53/55 | 52 s | about 13 GB |
-| `gemma4:26b-a4b-it-qat` | Macs, and whenever part of the model must run on the CPU | 53/55 | 83 s | about 15.8 GB |
+| model | use it for |
+|---|---|
+| `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` | the default: fast and small, leaving room for a long context |
+| `gpt-oss:20b` | fast; it uses few tokens per task, so long sessions fill the context slowly |
+| `gemma4:26b-a4b-it-qat` | when part of the model must run on the CPU: with about 4B parameters active per token, it stays usable there |
 
-Install any of them with `ollama pull <model>`. gemma4:26b is a mixture-of-experts model with about 4B parameters active per token, so it stays usable when part of it runs on the CPU: on a 24 GB M2 MacBook Air it passed every task twice (22/22) at about 25 tok/s with 40% on the CPU, against 19/22 for gpt-oss:20b. On a 16 GB card it only fits entirely when nothing else, such as the desktop, uses that card; at 97% on the GPU it is 2.5 times slower. MiniCPM5's misses were all one detail: in the `ttl-cache` task its `delete()` reported success for expired keys. MiniCPM5 hasn't been benchmarked on a Mac yet; gemma4:26b has. With less than about 11 GB of GPU memory, localcode recommends `gemma4:12b-it-qat` on first run. Models of 18 GB and more don't load or run far too slowly on a 24 GB Mac. See [bench/RESULTS.md](bench/RESULTS.md) for the full comparison.
+Install any of them with `ollama pull <model>`. With less than about 11 GB of GPU memory, localcode recommends `gemma4:12b-it-qat` on first run. Run `bench/` on your own machine to compare models there.
 
-On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes and processed
-prompts up to twice as fast in the benchmarks, with no change in pass rates. To turn it on, run
+On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes, at a small cost in
+accuracy that varies by model. To turn it on, run
 `sudo systemctl edit ollama`, add these lines under `[Service]`, then `sudo systemctl restart ollama`:
 
 ```ini

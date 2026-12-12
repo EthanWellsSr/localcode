@@ -53,14 +53,14 @@ if not OLLAMA_HOST.startswith("http"):
 DEFAULT_MODEL = "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M"
 VERSION = "1.6.0"
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
-# set_context() changes it. MiniCPM5 at 128k runs entirely on a 16 GB RTX 5060 Ti (about 13 GB).
+# set_context() changes it.
 DEFAULT_NUM_CTX = 131072
 NUM_CTX_OVERRIDE = int(os.environ["LOCALCODE_NUM_CTX"]) if os.environ.get("LOCALCODE_NUM_CTX", "").strip() else None
 NUM_CTX = NUM_CTX_OVERRIDE or DEFAULT_NUM_CTX
 CONTEXT_CHOICES = (32768, 65536, 131072)
 MAX_OUTPUT = int(os.environ.get("LOCALCODE_MAX_OUTPUT", "12288"))  # tokens per reply, thinking included
 # Layers Ollama puts on the GPU. Ollama keeps a safety margin and may leave a model that nearly fits a few percent on the
-# CPU, which can cost most of its speed (gemma4:26b on a 16 GB RTX 5060 Ti: 43 tok/s at 97% GPU, 117 tok/s with 999).
+# CPU, which can cost most of its speed.
 NUM_GPU = int(os.environ["LOCALCODE_NUM_GPU"]) if os.environ.get("LOCALCODE_NUM_GPU", "").strip() else None
 MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
@@ -3084,16 +3084,15 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
-# Best benchmarked model for each amount of GPU memory (GB), largest first; see bench/RESULTS.md. MiniCPM5 takes
+# Recommended model for each amount of GPU memory (GB), largest first. MiniCPM5 takes
 # about 11 GB at a 64k context; below that, gemma4:12b.
 RECOMMENDED = [(11, DEFAULT_MODEL, 9), (0, "gemma4:12b-it-qat", 7)]
 
 
-# Models that /model marks as recommended, each for its own use. On a 16 GB RTX 5060 Ti at 64k, every layer on the GPU
-# and every task five times, the three tied on accuracy (52-53 of 55) and differed in speed and memory.
+# Models that /model marks as recommended, each for its own use.
 PICKS = {
     DEFAULT_MODEL: "the default; fastest, about 11 GB",
-    "gemma4:26b-a4b-it-qat": "best on Macs and when partly on the CPU",
+    "gemma4:26b-a4b-it-qat": "best when partly on the CPU",
     "gpt-oss:20b": "fast, uses the least context",
 }
 
@@ -3116,7 +3115,7 @@ _gpu = None
 def fits_gpu(size_bytes):
     """Whether a model of this size, plus room for the context, fits in GPU memory; None if there's no GPU.
 
-    About 2 GB at 64k: gpt-oss:20b and gemma4:26b mostly use sliding-window attention, and on a 16 GB RTX 5060 Ti their
+    About 2 GB at 64k: gpt-oss:20b and gemma4:26b mostly use sliding-window attention, and their
     whole context cache took 0.2-0.7 GB at 32k-64k, with Ollama's compute buffers on top."""
     global _gpu
     if _gpu is None:

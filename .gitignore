@@ -5,3 +5,4 @@ build/
 *.egg-info/
 RTX 5060 Ti - Micro Center.txt
 .aider*
+docs/linux-gpu-handoff.md
