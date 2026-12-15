@@ -1,6 +1,9 @@
 """localcode with an OpenAI-style model server (LOCALCODE_API=openai), tested against a real local HTTP server."""
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -302,3 +305,13 @@ class OllamaUnchangedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnvironmentTest(unittest.TestCase):
+    def test_tests_ignore_localcode_settings_in_the_environment(self):
+        # Ollama-mode tests sent to a live server were slow and failed when run from a shell with these set.
+        env = dict(os.environ, LOCALCODE_API="openai", LOCALCODE_BASE_URL="http://127.0.0.1:9/v1",
+                   LOCALCODE_TRACE=os.devnull)
+        p = subprocess.run([sys.executable, "-m", "unittest", "tests.test_agent"], cwd=Path(__file__).parent.parent,
+                           env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
