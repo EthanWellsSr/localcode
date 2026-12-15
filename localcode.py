@@ -50,6 +50,20 @@ from localcode_ui import (
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 if not OLLAMA_HOST.startswith("http"):
     OLLAMA_HOST = "http://" + OLLAMA_HOST
+# Which API the model server speaks: Ollama's own (the default) or the OpenAI-style one that Strata, llama.cpp,
+# LM Studio and vLLM serve. LOCALCODE_BASE_URL is where that server's API starts, /v1 included.
+API = os.environ.get("LOCALCODE_API", "ollama").strip().lower() or "ollama"
+if API not in ("ollama", "openai"):
+    sys.exit(f"LOCALCODE_API must be ollama or openai, not {API!r}")
+OPENAI = API == "openai"
+BASE_URL = os.environ.get("LOCALCODE_BASE_URL", "http://localhost:8080/v1").strip().rstrip("/")
+if not BASE_URL.startswith("http"):
+    BASE_URL = "http://" + BASE_URL
+API_KEY = os.environ.get("LOCALCODE_API_KEY", "").strip()
+SERVER_NAME = "the model server" if OPENAI else "Ollama"
+SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
+# Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
+OPENAI_FALLBACK_CTX = 32768
 DEFAULT_MODEL = "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M"
 VERSION = "1.6.0"
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
@@ -1993,6 +2007,243 @@ def stream_lines(resp):
                 yield json.loads(line)
 
 
+def chat(payload):
+    """Send one chat request built in Ollama's shape. Returns the reply, or for a streamed request an iterator of
+    chunks, also in Ollama's shape, whichever API the model server speaks."""
+    if not OPENAI:
+        return ollama("/api/chat", payload, stream=payload.get("stream", False))
+    started = time.monotonic()
+    resp = openai_request("/chat/completions", openai_body(payload), stream=payload.get("stream", False))
+    return openai_stream(resp, started) if payload.get("stream") else openai_reply(resp, started)
+
+
+# ---------------------------------------------------------------- OpenAI-style servers (LOCALCODE_API=openai)
+
+
+def openai_request(path, body=None, stream=False):
+    """A GET (no body) or POST to the OpenAI-style server. Returns the parsed JSON, or the open response to stream."""
+    headers = {"Content-Type": "application/json"}
+    if API_KEY:
+        headers["Authorization"] = f"Bearer {API_KEY}"
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE_URL + path, data=data, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=600)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(openai_error(error)) from None
+    if stream:
+        return resp
+    with resp:
+        return json.loads(resp.read())
+
+
+def openai_error(error):
+    """The server's own message for a failed request: OpenAI-style servers put it in error.message."""
+    try:
+        text = error.read().decode("utf-8", "replace")
+        error.close()
+    except (OSError, AttributeError):
+        text = ""
+    message = text.strip() or str(error)
+    try:
+        body = json.loads(text)
+        found = body.get("error", body.get("detail", body.get("message")))
+        if isinstance(found, dict):
+            found = found.get("message") or json.dumps(found)
+        if found:
+            message = str(found)
+    except (ValueError, AttributeError):
+        pass
+    return f"Model server ({getattr(error, 'code', '?')}): {message[:2000]}"
+
+
+def openai_messages(messages):
+    """Messages in Ollama's shape converted to the OpenAI shape.
+
+    OpenAI-style servers pair each tool result with its call by ID, where Ollama goes by order: calls get IDs
+    and results take them in order. A result with no call left to answer goes as a user message, and a call left
+    unanswered gets an empty result, since many servers reject either. System messages after the first go as user
+    messages, which chat templates such as Qwen's refuse anywhere but at the start."""
+    out, pending = [], []
+
+    def answer_pending():
+        while pending:
+            out.append({"role": "tool", "tool_call_id": pending.pop(0), "content": "(no result)"})
+
+    for n, message in enumerate(messages):
+        role, content = message.get("role"), message.get("content") or ""
+        if role == "tool":
+            if pending:
+                out.append({"role": "tool", "tool_call_id": pending.pop(0), "content": content})
+            else:
+                out.append({"role": "user", "content": f"Tool result for {message.get('tool_name') or 'a tool'}:\n"
+                                                       f"{content}"})
+            continue
+        answer_pending()
+        if role == "assistant":
+            sent = {"role": "assistant", "content": content}
+            calls = []
+            for j, call in enumerate(message.get("tool_calls") or []):
+                fn = call.get("function", {})
+                args = fn.get("arguments", {})
+                call_id = call.get("id") or f"call_{n}_{j}"
+                calls.append({"id": call_id, "type": "function",
+                              "function": {"name": fn.get("name", ""),
+                                           "arguments": args if isinstance(args, str)
+                                           else json.dumps(args, ensure_ascii=False)}})
+                pending.append(call_id)
+            if calls:
+                sent["tool_calls"] = calls
+            out.append(sent)
+        elif role == "system" and n > 0:
+            out.append({"role": "user", "content": content})
+        else:
+            out.append({"role": role, "content": content})
+    answer_pending()
+    return out
+
+
+def openai_body(payload):
+    """An Ollama-shaped chat request as an OpenAI-style one. The context size and GPU layers are set where the
+    server starts, so num_ctx and num_gpu are left out, and so is think: no thinking levels are offered there."""
+    body = {"model": payload["model"], "messages": openai_messages(payload["messages"]),
+            "stream": bool(payload.get("stream"))}
+    if payload.get("tools"):
+        body["tools"] = payload["tools"]
+    options = payload.get("options", {})
+    if "num_predict" in options:
+        body["max_tokens"] = options["num_predict"]
+    if "temperature" in options:
+        body["temperature"] = options["temperature"]
+    if payload.get("format"):
+        body["response_format"] = {"type": "json_schema",
+                                   "json_schema": {"name": "reply", "schema": payload["format"]}}
+    if body["stream"]:
+        body["stream_options"] = {"include_usage": True}  # token counts in the last chunk
+    return body
+
+
+def openai_arguments(text):
+    """Tool-call arguments from JSON text: a dict when they parse, else the text, which tool_arguments then
+    reports to the model as invalid."""
+    if not isinstance(text, str):
+        return text if text is not None else {}
+    if not text.strip():
+        return {}
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return text
+    return value if isinstance(value, dict) else text
+
+
+def openai_tool_calls(calls):
+    """Finished OpenAI-style tool calls in Ollama's shape, keeping each call's ID."""
+    out = []
+    for call in calls or []:
+        fn = call.get("function") or {}
+        if not fn.get("name"):
+            continue
+        converted = {"function": {"name": fn["name"], "arguments": openai_arguments(fn.get("arguments"))}}
+        if call.get("id"):
+            converted["id"] = call["id"]
+        out.append(converted)
+    return out
+
+
+def openai_reasoning(message):
+    """Reasoning text, which servers name reasoning_content (llama.cpp, vLLM) or reasoning."""
+    return message.get("reasoning_content") or message.get("reasoning") or ""
+
+
+def openai_stats(usage, finish, started, first_token, ended):
+    """The done fields of Ollama's last chunk: why the reply ended, token counts and timings in nanoseconds."""
+    usage = usage or {}
+    first = first_token or ended
+    return {"done": True, "done_reason": "length" if finish == "length" else "stop",
+            "prompt_eval_count": usage.get("prompt_tokens"), "eval_count": usage.get("completion_tokens"),
+            "prompt_eval_duration": int((first - started) * 1e9), "eval_duration": int(max(ended - first, 1e-3) * 1e9)}
+
+
+def openai_reply(reply, started):
+    """A whole OpenAI-style reply as Ollama's."""
+    choice = (reply.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    out = {"message": {"role": "assistant", "content": message.get("content") or "",
+                       "thinking": openai_reasoning(message),
+                       "tool_calls": openai_tool_calls(message.get("tool_calls"))}}
+    ended = time.monotonic()
+    out.update(openai_stats(reply.get("usage"), choice.get("finish_reason"), started, None, ended))
+    return out
+
+
+def openai_stream(resp, started):
+    """Server-sent events from an OpenAI-style server as Ollama-shaped chunks. Tool calls arrive in pieces (the
+    name, then the arguments a few characters at a time), so they're put together and sent with the last chunk.
+    Closing the generator early closes the connection, which stops the server generating."""
+    calls, finish, usage, first_token = {}, None, None, None
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue  # blank lines between events, comments and event names
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            event = json.loads(data)
+            if event.get("error"):
+                error = event["error"]
+                yield {"error": error.get("message") if isinstance(error, dict) else str(error)}
+                return
+            if event.get("usage"):
+                usage = event["usage"]
+            for choice in event.get("choices") or []:
+                delta = choice.get("delta") or {}
+                for piece in delta.get("tool_calls") or []:
+                    call = calls.setdefault(piece.get("index", len(calls)),
+                                            {"id": None, "function": {"name": "", "arguments": ""}})
+                    if piece.get("id"):
+                        call["id"] = piece["id"]
+                    fn = piece.get("function") or {}
+                    call["function"]["name"] += fn.get("name") or ""
+                    args = fn.get("arguments")
+                    call["function"]["arguments"] += args if isinstance(args, str) else (
+                        json.dumps(args) if args else "")
+                if choice.get("finish_reason"):
+                    finish = choice["finish_reason"]
+                text, thinking = delta.get("content") or "", openai_reasoning(delta)
+                if text or thinking:
+                    if first_token is None:
+                        first_token = time.monotonic()
+                    yield {"message": {"role": "assistant", "content": text, "thinking": thinking}, "done": False}
+    last = {"message": {"role": "assistant", "content": "",
+                        "tool_calls": openai_tool_calls([calls[i] for i in sorted(calls)])}}
+    last.update(openai_stats(usage, finish, started, first_token, time.monotonic()))
+    yield last
+
+
+def openai_models():
+    """The models the OpenAI-style server offers, as listed by /models."""
+    return [m for m in openai_request("/models").get("data", []) if isinstance(m, dict) and m.get("id")]
+
+
+def openai_context(model):
+    """The context size the server reports for a model, or None. Servers name it differently: vLLM's
+    max_model_len, LM Studio's loaded_context_length, others' context_length or meta.n_ctx."""
+    try:
+        entries = openai_models()
+    except (urllib.error.URLError, OSError, ValueError, RuntimeError):
+        return None
+    for entry in entries:
+        if entry["id"] != model:
+            continue
+        for source in (entry, entry.get("meta") or {}):
+            for key in ("context_length", "max_model_len", "loaded_context_length", "context_window", "n_ctx"):
+                if isinstance(source.get(key), int) and source[key] > 0:
+                    return source[key]
+    return None
+
+
 def runaway(text, probe=120, window=4000, times=6):
     """Whether generated text has fallen into a loop: its last few lines keep recurring at the end."""
     if len(text) < window // 2:
@@ -2415,7 +2666,7 @@ class Agent:
         spinner = Spinner("summarizing the conversation to free up context")
         try:
             for attempt in range(2):  # a second try with twice the room before giving up
-                reply = ollama("/api/chat", payload)
+                reply = chat(payload)
                 summary = (reply.get("message", {}).get("content") or "").strip()
                 if summary:
                     return summary
@@ -2460,7 +2711,7 @@ class Agent:
         think_start, thinking = None, ""
         self.cut_off = None
         try:
-            chunks = ollama("/api/chat", payload, stream=True)
+            chunks = chat(payload)
         except RuntimeError as error:
             # Ollama can also reject a malformed tool call with an error status instead of an error chunk.
             if not TOOL_CALL_ERROR.search(str(error)):
@@ -2912,11 +3163,16 @@ def save_state(**updates):
 
 
 def list_models():
+    if OPENAI:
+        return sorted(m["id"] for m in openai_models())
     return sorted(m["name"] for m in ollama("/api/tags").get("models", []))
 
 
 def model_details():
-    """Installed models with size, parameter count, and whether they support tool calling."""
+    """Installed models with size, parameter count, and whether they support tool calling. An OpenAI-style server
+    reports none of these, so its models have no size and are taken to support tools."""
+    if OPENAI:
+        return [{"name": name, "size": None, "params": "", "tools": True} for name in list_models()]
     details = []
     for m in sorted(ollama("/api/tags").get("models", []), key=lambda m: m["name"]):
         try:
@@ -2955,7 +3211,10 @@ def gpu_memory():
 
 
 def gpu_share(model):
-    """The share of a loaded model in GPU memory (0-1), or None when Ollama doesn't have it loaded."""
+    """The share of a loaded model in GPU memory (0-1), or None when Ollama doesn't have it loaded. An
+    OpenAI-style server doesn't say, so None."""
+    if OPENAI:
+        return None
     try:
         for loaded in ollama("/api/ps").get("models", []):
             if loaded.get("name") == model or loaded.get("model") == model:
@@ -2988,7 +3247,10 @@ def thinking_options(model):
     Ollama 0.34.3 and later report them in /api/show as thinking: {values, default}, per model (gpt-oss:
     low/medium/high; Qwen 3.8: off/low/medium/xhigh; Gemma 4, GLM, DeepSeek and others: on/off). Older servers
     only list a "thinking" capability: there gpt-oss takes effort levels and other thinking models on or off.
-    A model with one fixed setting has nothing to choose, so it gets no levels."""
+    A model with one fixed setting has nothing to choose, so it gets no levels. OpenAI-style servers have no
+    common way to report or set levels, so models there get none."""
+    if OPENAI:
+        return [], None
     try:
         info = ollama("/api/show", {"model": model})
     except (urllib.error.URLError, OSError, ValueError):
@@ -3030,7 +3292,10 @@ def pick_thinking(model, current, options, default=None, chooser=pick):
 
 
 def model_max_context(model):
-    """The longest context the model was trained for, as Ollama reports it, or None."""
+    """The longest context the model was trained for, as Ollama reports it, or None. With an OpenAI-style server:
+    the context the server runs it at, if it says."""
+    if OPENAI:
+        return openai_context(model)
     try:
         info = ollama("/api/show", {"model": model}).get("model_info", {})
     except (urllib.error.URLError, OSError, ValueError):
@@ -3052,6 +3317,8 @@ def context_for(model, max_ctx=None):
     (at most the model's maximum)."""
     if NUM_CTX_OVERRIDE:
         return NUM_CTX_OVERRIDE
+    if OPENAI:  # the server sets the context when it starts; going over it fails the request
+        return max_ctx or OPENAI_FALLBACK_CTX
     saved = load_state().get("context", {}).get(model)
     if isinstance(saved, int) and saved > 0:
         return saved
@@ -3142,17 +3409,20 @@ def pick_model(current, chooser=pick):
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
 
     def placement(m):
+        if m["size"] is None:
+            return ""
         fits = fits_gpu(m["size"])
         return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU")
 
     best = recommended_model()[0]
-    rows = [f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
+    rows = [(f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
+             if m["size"] is not None else abbreviate(m["name"], width))
             + ("  (current)" if m["name"] == current else "")
             + ("" if m["tools"] else "  · text fallback") + placement(m)
             + recommendation(m["name"], best) for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
-             "Choose your Ollama model · type a name, size, or capability to filter")
+             f"Choose your {'' if OPENAI else 'Ollama '}model · type a name, size, or capability to filter")
     return names[i] if i is not None else None
 
 
@@ -3439,7 +3709,7 @@ EDITOR_HISTORY_PATH = STATE_PATH.parent / "history.jsonl"
 
 def header_lines(agent, width, height):
     """Keep the identity visible without spending the conversation's screen space."""
-    title = "  " + cyan("◆") + " " + bold("localcode") + dim(f" v{VERSION}  /  Ollama")
+    title = "  " + cyan("◆") + " " + bold("localcode") + dim(f" v{VERSION}  /  {'OpenAI-style server' if OPENAI else 'Ollama'}")
     if height < 16:
         return [title]
     project = abbreviate(short_path(agent.tools.root), max(1, width - 4))
@@ -3461,7 +3731,7 @@ def show_status(agent):
     print(bold("Session"))
     for label, value in [
         ("Version", VERSION), ("Model", agent.model), ("Thinking", thinking_label(agent) + " (/model to change)"),
-        ("Ollama", OLLAMA_HOST),
+        ("Model server" if OPENAI else "Ollama", SERVER_URL),
         ("Shell", SHELL_DESCRIPTION),
         ("Workspace", str(agent.tools.root)),
         ("Instructions", str(agent.instructions) if agent.instructions else "No project instructions"),
@@ -4577,12 +4847,23 @@ def main():
     if args.stop_on_pass and not checks:
         ap.error("--stop-on-pass requires --check")
 
-    try:
-        installed = list_models()
-    except (urllib.error.URLError, OSError):
-        if not start_ollama():
-            sys.exit(1)
-        installed = list_models()
+    if OPENAI:
+        try:
+            installed = list_models()
+        except (urllib.error.URLError, OSError, ValueError, RuntimeError) as error:
+            sys.exit(red(f"Can't reach the model server at {BASE_URL}: {getattr(error, 'reason', error)}") + "\n"
+                     "Start it, or set LOCALCODE_BASE_URL to where its API starts, /v1 included "
+                     "(for example http://localhost:8080/v1).")
+        if not installed:
+            sys.exit(red(f"The model server at {BASE_URL} lists no models.") + " Load a model there, then start "
+                     "localcode again.")
+    else:
+        try:
+            installed = list_models()
+        except (urllib.error.URLError, OSError):
+            if not start_ollama():
+                sys.exit(1)
+            installed = list_models()
     if not installed:
         suggested, size, machine = recommended_model()
         if not ask_yes(f"No models are installed yet. For this machine ({machine}) localcode recommends {suggested} "
@@ -4597,8 +4878,9 @@ def main():
     model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model") or DEFAULT_MODEL
     if model not in installed:
         if args.prompt or not sys.stdin.isatty():
-            sys.exit(red(f"Model {model} isn't installed. Installed: {', '.join(installed)}"))
-        print(yellow(f"Model {model} isn't installed."))
+            sys.exit(red(f"Model {model} isn't {'offered by the model server' if OPENAI else 'installed'}. "
+                         f"{'Offered' if OPENAI else 'Installed'}: {', '.join(installed)}"))
+        print(yellow(f"Model {model} isn't {'offered by the model server' if OPENAI else 'installed'}."))
         model = pick_model(None)
         if not model:
             return
@@ -4610,11 +4892,15 @@ def main():
     if args.think and args.think != "default":
         if args.think not in options:
             sys.exit(red(f"{model} doesn't offer thinking level {args.think}.") + (
-                f" It offers: {', '.join(['default'] + options)}." if options else " It has no thinking levels to choose in Ollama."))
+                f" It offers: {', '.join(['default'] + options)}." if options else " It has no thinking levels to choose in " + SERVER_NAME + "."))
         agent.think = args.think
     elif not args.think:
         agent.think = saved_thinking(model, options)
-    set_context(context_for(model, model_max_context(model)))
+    max_ctx = model_max_context(model)
+    set_context(context_for(model, max_ctx))
+    if OPENAI and not max_ctx and not NUM_CTX_OVERRIDE:
+        print(dim(f"The model server doesn't report {model}'s context size, so localcode assumes "
+                  f"{context_label(OPENAI_FALLBACK_CTX)}. Set LOCALCODE_NUM_CTX to the size the server runs it at."))
 
     if args.prompt:
         try:
@@ -4686,13 +4972,14 @@ def main():
                             if not name:
                                 continue
                         elif name not in list_models():
-                            print(red(f"{name} isn't installed.") + dim(" Run /model to pick from the installed ones."))
+                            print(red(f"{name} isn't {'offered by the model server' if OPENAI else 'installed'}.")
+                                  + dim(f" Run /model to pick from the {'ones it offers' if OPENAI else 'installed ones'}."))
                             continue
                         options, default = thinking_options(name)
                         if level and level != "default" and level not in options:
                             print(red(f"{name} doesn't offer thinking level {level}.") + dim(
                                 f" It offers: {', '.join(['default'] + options)}." if options
-                                else " It has no thinking levels to choose in Ollama."))
+                                else " It has no thinking levels to choose in " + SERVER_NAME + "."))
                             continue
                         if name != agent.model:
                             agent.model = name
@@ -4709,7 +4996,7 @@ def main():
                                 save_thinking(name, think)
                         max_ctx = model_max_context(name)
                         set_context(context_for(name, max_ctx))
-                        if not rest.strip() and not NUM_CTX_OVERRIDE:
+                        if not rest.strip() and not NUM_CTX_OVERRIDE and not OPENAI:
                             size = pick_context(name, NUM_CTX, max_ctx, chooser=chooser)
                             if size:
                                 set_context(size)

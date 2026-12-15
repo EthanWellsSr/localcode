@@ -191,10 +191,23 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | `LOCALCODE_SHOW_THINKING` | off; `1` prints reasoning models' thinking in full |
 | `LOCALCODE_MAX_OUTPUT` | `12288` tokens per reply, thinking included |
 | `LOCALCODE_VERIFY_NUDGE` | on; `0` stops asking the model to test its changes before finishing |
+| `LOCALCODE_API` | `ollama`; `openai` talks to an OpenAI-style server instead (see below) |
+| `LOCALCODE_BASE_URL` | `http://localhost:8080/v1`: where the OpenAI-style server's API starts, `/v1` included |
+| `LOCALCODE_API_KEY` | none; sent as a bearer token to the OpenAI-style server |
 
 `/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model.
 
 When the next request would pass 85% of the context window, the model writes a summary of the conversation so far (what you asked, what it changed, what it learned about the code, what's left) and the summary replaces the earlier messages; your current request and its two most recent tool steps stay word for word. This happens once each time the window fills, with a one-line notice, and the work carries on. Sizes come from Ollama's own token counts. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/handoff` still see the whole conversation. There is no limit on the number of steps in a task; localcode stops a model that keeps repeating the same tool call, and Ctrl-C stops a task at any time.
+
+### Other model servers
+
+localcode can also use a server that speaks the OpenAI-style chat API, such as [Strata](https://github.com/Niko1221/Strata), llama.cpp's `llama-server`, LM Studio or vLLM. Start the server with the model loaded, then:
+
+```sh
+LOCALCODE_API=openai LOCALCODE_BASE_URL=http://localhost:8080/v1 localcode
+```
+
+Everything works the same, with these differences. The server sets the context size and GPU use when it starts, so `/model` doesn't ask for a context size: localcode uses the size the server reports, else `LOCALCODE_NUM_CTX`, else 32k. Set `LOCALCODE_NUM_CTX` to the size the server runs at, so compaction happens before the server's limit. `/model` lists the models the server offers, without sizes, and offers no thinking levels. Downloading models is left to the server.
 
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 
