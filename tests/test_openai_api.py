@@ -270,9 +270,29 @@ class MessageConversionTest(unittest.TestCase):
         ]
         out = localcode.openai_messages(messages)
         self.assertEqual(out[1], {"role": "user", "content": "Tool result for grep:\nleft from before compaction"})
-        self.assertEqual(out[3], {"role": "tool", "tool_call_id": "call_2_0", "content": "(no result)"})
-        self.assertEqual(out[4], {"role": "user", "content": "plan mode note"})
+        self.assertEqual(out[3], {"role": "tool", "tool_call_id": "call_2_0",
+                                  "content": "(no result)\n\nplan mode note\n\nnext"})
+        self.assertEqual(len(out), 4)
         self.assertEqual(out[0], {"role": "system", "content": "sys"})
+
+    def test_no_two_user_turns_without_an_assistant_reply_between(self):
+        # Mistral's template ignores tool calls and results and refuses user, user: a nudge after a run of tool
+        # calls joins the last result, and user messages in a row join each other.
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "diff", "arguments": {}}}]},
+            {"role": "tool", "content": "R", "tool_name": "diff"},
+            {"role": "user", "content": "run the tests"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "system", "content": "note"},
+            {"role": "user", "content": "thanks"},
+        ]
+        out = localcode.openai_messages(messages)
+        self.assertEqual([m["role"] for m in out], ["system", "user", "assistant", "tool", "assistant", "user"])
+        self.assertEqual(out[3]["content"], "R\n\nrun the tests")
+        self.assertEqual(out[5]["content"], "note\n\nthanks")
+        self.assertEqual(messages[4], {"role": "user", "content": "run the tests"})  # the agent's history is unchanged
 
     def test_body_maps_options_and_format(self):
         body = localcode.openai_body({"model": "m", "messages": [], "stream": False, "think": "high",

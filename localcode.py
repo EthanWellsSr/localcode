@@ -2063,8 +2063,17 @@ def openai_messages(messages):
     OpenAI-style servers pair each tool result with its call by ID, where Ollama goes by order: calls get IDs
     and results take them in order. A result with no call left to answer goes as a user message, and a call left
     unanswered gets an empty result, since many servers reject either. System messages after the first go as user
-    messages, which chat templates such as Qwen's refuse anywhere but at the start."""
+    messages, which chat templates such as Qwen's refuse anywhere but at the start. A user message right after
+    tool results or another user message joins it, since templates such as Mistral's refuse two user turns
+    without an assistant reply between (tool calls and results don't count as one)."""
     out, pending = [], []
+
+    def add_user(text):
+        last = out[-1] if out else None
+        if last and last["role"] in ("user", "tool") and isinstance(last.get("content"), str):
+            last["content"] += "\n\n" + text
+        else:
+            out.append({"role": "user", "content": text})
 
     def answer_pending():
         while pending:
@@ -2076,8 +2085,7 @@ def openai_messages(messages):
             if pending:
                 out.append({"role": "tool", "tool_call_id": pending.pop(0), "content": content})
             else:
-                out.append({"role": "user", "content": f"Tool result for {message.get('tool_name') or 'a tool'}:\n"
-                                                       f"{content}"})
+                add_user(f"Tool result for {message.get('tool_name') or 'a tool'}:\n{content}")
             continue
         answer_pending()
         if role == "assistant":
@@ -2095,8 +2103,8 @@ def openai_messages(messages):
             if calls:
                 sent["tool_calls"] = calls
             out.append(sent)
-        elif role == "system" and n > 0:
-            out.append({"role": "user", "content": content})
+        elif role == "user" or (role == "system" and n > 0):
+            add_user(content)
         else:
             out.append({"role": role, "content": content})
     answer_pending()
