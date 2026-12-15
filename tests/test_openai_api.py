@@ -178,6 +178,14 @@ class OpenAITest(unittest.TestCase):
         self.assertEqual(result["role"], "tool")
         self.assertIn("not valid JSON", result["content"])
 
+    def test_reply_of_only_tool_calls_times_generation_from_the_first_piece(self):
+        call = delta(tool_calls=[{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}])
+        resp = io.BytesIO(sse(call, *finish("tool_calls")).encode())
+        with mock.patch.object(localcode.time, "monotonic", side_effect=[1.0, 3.0]):
+            last = list(localcode.openai_stream(resp, started=0.0))[-1]
+        self.assertEqual(last["prompt_eval_duration"], 1_000_000_000)
+        self.assertEqual(last["eval_duration"], 2_000_000_000)
+
     def test_cut_off_by_length_asks_to_continue(self):
         self.server.replies = [(200, sse(delta(content="The answer is"), *finish("length"))),
                                (200, sse(delta(content=" 42."), *finish()))]

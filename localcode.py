@@ -2200,6 +2200,8 @@ def openai_stream(resp, started):
             for choice in event.get("choices") or []:
                 delta = choice.get("delta") or {}
                 for piece in delta.get("tool_calls") or []:
+                    if first_token is None:
+                        first_token = time.monotonic()  # a reply can be only tool calls
                     call = calls.setdefault(piece.get("index", len(calls)),
                                             {"id": None, "function": {"name": "", "arguments": ""}})
                     if piece.get("id"):
