@@ -6,7 +6,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 import localcode
-from localcode import Agent, Tools
+from localcode import Agent
+from tools import Tools
 
 
 def call(name, **arguments):

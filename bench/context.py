@@ -117,7 +117,7 @@ def hardware_ceiling(model, limit, num_gpu=None, sizes=SIZES):
 
 def haystack_text():
     """Real source code to fill the context with: localcode itself and the benchmark fixtures."""
-    files = [ROOT / "localcode.py", ROOT / "localcode_ui.py", ROOT / "localcode_os.py"]
+    files = [ROOT / "localcode.py", ROOT / "localcode_ui.py", ROOT / "localcode_os.py", ROOT / "tools.py"]
     files += sorted((BENCH / "fixtures").rglob("*.py"))
     files += sorted((ROOT / "tests").glob("*.py"))
     parts = []

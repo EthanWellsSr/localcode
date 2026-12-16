@@ -25,6 +25,7 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - A reply that is raw tool-call markup Ollama didn't parse is asked for again instead of being taken as the answer.
 - `write_file` and `apply_files` take off `read_file` line numbers copied into whole-file content.
 - Add unit tests, GitHub Actions on Linux, macOS and Windows, and `bench/` for benchmarking models on realistic tasks.
+- The tool implementations moved from `localcode.py` into their own module, `tools.py`. No behavior change; the agent, REPL and model clients stayed where they were.
 
 ## v1.6.0 — 2026-11-30
 

@@ -3,7 +3,8 @@ import unittest
 from pathlib import Path
 
 import localcode
-from localcode import Tools, apply_hunks, close_json, looks_like_patch, normalize_args, parse_patch, recover_tool_call
+import tools
+from tools import Tools, apply_hunks, close_json, looks_like_patch, normalize_args, parse_patch, recover_tool_call
 
 SOURCE = "def load(path=None):\n    settings = 1\n    if path is None:\n        return settings\n    return 2\n"
 
@@ -65,11 +66,11 @@ class PatchToolsTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / "config.py").write_text(SOURCE)
         self.tools = Tools(self.root, auto_approve=True)
-        self._print_diff = localcode.print_diff
-        localcode.print_diff = lambda *a, **k: None
+        self._print_diff = tools.print_diff
+        tools.print_diff = lambda *a, **k: None
 
     def tearDown(self):
-        localcode.print_diff = self._print_diff
+        tools.print_diff = self._print_diff
         self.tmp.cleanup()
 
     def test_write_file_with_a_diff_applies_it(self):
@@ -148,11 +149,11 @@ class RewriteGuardTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / "handlers.py").write_text(HANDLERS)
         self.tools = Tools(self.root, auto_approve=True)
-        self._print_diff = localcode.print_diff
-        localcode.print_diff = lambda *a, **k: None
+        self._print_diff = tools.print_diff
+        tools.print_diff = lambda *a, **k: None
 
     def tearDown(self):
-        localcode.print_diff = self._print_diff
+        tools.print_diff = self._print_diff
         self.tmp.cleanup()
 
     def test_fragment_over_file_is_refused_once(self):
