@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import localcode as lc  # noqa: E402
 import localcode_os as los  # noqa: E402
+import tools as tl  # noqa: E402
 
 RESULTS = []
 
@@ -91,13 +92,13 @@ code, out = lc.run_process("sleep 30 & echo started", str(work), 30, shell=True)
 took = time.monotonic() - start
 check("background job: returns when the command exits", code == 0 and "started" in out and took < 10,
       f"{took:.1f}s")
-check("background job: kept until exit", len(lc.BACKGROUND_TREES) == 1)
-tree = next(iter(lc.BACKGROUND_TREES))
+check("background job: kept until exit", len(tl.BACKGROUND_TREES) == 1)
+tree = next(iter(tl.BACKGROUND_TREES))
 check("background job: still running", tree.running())
-lc.stop_background()
+tl.stop_background()
 time.sleep(1)
 check("background job: stopped at exit", not tree.running())
-lc.BACKGROUND_TREES.clear()
+tl.BACKGROUND_TREES.clear()
 
 code, out = lc.run_process([sys.executable, "-c", "print('list form')"], str(work), 30)
 check("argument-list command", (code, out.strip()) == (0, "list form"), repr(out))
