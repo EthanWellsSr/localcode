@@ -2,7 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from localcode import Tools, match_symbol, outline_text, python_symbols, regex_symbols, repo_map
+from localcode import repo_map
+from tools import Tools, match_symbol, outline_text, python_symbols, regex_symbols
 
 PY = '''import os
 

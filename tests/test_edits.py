@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import localcode
-from localcode import Tools, fuzzy_replace, strip_read_prefixes, syntax_error
+import tools
+from tools import Tools, fuzzy_replace, strip_read_prefixes, syntax_error
 
 SOURCE = """class A:
     def f(self):
@@ -57,11 +57,11 @@ class EditFileTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / "a.py").write_text(SOURCE)
         self.tools = Tools(self.root, auto_approve=True)
-        self._print_diff = localcode.print_diff
-        localcode.print_diff = lambda *a, **k: None
+        self._print_diff = tools.print_diff
+        tools.print_diff = lambda *a, **k: None
 
     def tearDown(self):
-        localcode.print_diff = self._print_diff
+        tools.print_diff = self._print_diff
         self.tmp.cleanup()
 
     def test_prefixed_old_string(self):
@@ -125,8 +125,8 @@ class LooseFirstLineTest(unittest.TestCase):
 
 class RemovalWarningTest(unittest.TestCase):
     def setUp(self):
-        self.real, localcode.print_diff = localcode.print_diff, lambda *a, **k: None
-        self.addCleanup(setattr, localcode, "print_diff", self.real)
+        self.real, tools.print_diff = tools.print_diff, lambda *a, **k: None
+        self.addCleanup(setattr, tools, "print_diff", self.real)
 
     def test_replacing_a_used_function_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,8 +144,8 @@ class RemovalWarningTest(unittest.TestCase):
 
 class BatchAndSeparatorTest(unittest.TestCase):
     def setUp(self):
-        self.real, localcode.print_diff = localcode.print_diff, lambda *a, **k: None
-        self.addCleanup(setattr, localcode, "print_diff", self.real)
+        self.real, tools.print_diff = tools.print_diff, lambda *a, **k: None
+        self.addCleanup(setattr, tools, "print_diff", self.real)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

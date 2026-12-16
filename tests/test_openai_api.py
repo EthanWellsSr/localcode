@@ -13,7 +13,9 @@ from pathlib import Path
 from unittest import mock
 
 import localcode
-from localcode import Agent, Tools
+import tools
+from localcode import Agent
+from tools import Tools
 
 
 def sse(*events):
@@ -81,7 +83,7 @@ class OpenAITest(unittest.TestCase):
     def setUp(self):
         self.server = FakeServer()
         patches = [mock.patch.object(localcode, "OPENAI", True), mock.patch.object(localcode, "BASE_URL", self.server.url),
-                   mock.patch.object(localcode, "API_KEY", ""), mock.patch.object(localcode, "print_diff", lambda *a, **k: None),
+                   mock.patch.object(localcode, "API_KEY", ""), mock.patch.object(tools, "print_diff", lambda *a, **k: None),
                    mock.patch.object(localcode, "ollama", self.no_ollama)]
         for p in patches:
             p.start()
@@ -143,7 +145,7 @@ class OpenAITest(unittest.TestCase):
         self.assertTrue(body["stream"])
         self.assertEqual(body["stream_options"], {"include_usage": True})
         self.assertEqual(body["max_tokens"], localcode.MAX_OUTPUT)
-        self.assertEqual(body["tools"], localcode.TOOL_SCHEMAS)
+        self.assertEqual(body["tools"], tools.TOOL_SCHEMAS)
         for key in ("options", "think", "keep_alive", "num_ctx"):
             self.assertNotIn(key, body)
         self.assertEqual(body["messages"][0]["role"], "system")

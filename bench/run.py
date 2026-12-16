@@ -157,7 +157,7 @@ def run_agent(harness, model, task, repo, run_dir, timeout, think, extra):
 def snapshot_harness(dest, source=ROOT):
     """Copy localcode into the run, so editing it during a long benchmark doesn't change what's measured."""
     dest.mkdir(parents=True)
-    for name in ("localcode.py", "localcode_ui.py", "localcode_os.py"):
+    for name in ("localcode.py", "localcode_ui.py", "localcode_os.py", "tools.py"):
         shutil.copy2(source / name, dest / name)
     if (source / "VERSION.txt").exists():
         return (source / "VERSION.txt").read_text().strip()
@@ -165,7 +165,7 @@ def snapshot_harness(dest, source=ROOT):
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=source, capture_output=True,
                                 text=True).stdout.strip()
         dirty = subprocess.run(["git", "status", "--porcelain", "--", "localcode.py", "localcode_ui.py",
-                                "localcode_os.py"], cwd=source, capture_output=True, text=True).stdout.strip()
+                                "localcode_os.py", "tools.py"], cwd=source, capture_output=True, text=True).stdout.strip()
     except OSError:
         commit, dirty = "unknown", ""
     return commit + ("+dirty" if dirty else "")

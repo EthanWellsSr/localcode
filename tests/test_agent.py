@@ -5,7 +5,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 import localcode
-from localcode import Agent, Tools
+import tools
+from localcode import Agent
+from tools import Tools
 
 
 class FakeOllama:
@@ -32,12 +34,12 @@ class AgentTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         (self.root / "shop.py").write_text("def total(order):\n    return sum(order)\n")
-        self.real = localcode.ollama, localcode.gpu_share, localcode.print_diff
+        self.real = localcode.ollama, localcode.gpu_share, tools.print_diff
         localcode.gpu_share = lambda model: None
-        localcode.print_diff = lambda *a, **k: None
+        tools.print_diff = lambda *a, **k: None
 
     def tearDown(self):
-        localcode.ollama, localcode.gpu_share, localcode.print_diff = self.real
+        localcode.ollama, localcode.gpu_share, tools.print_diff = self.real
         self.tmp.cleanup()
 
     def run_agent(self, agent, text):
@@ -65,7 +67,7 @@ class AgentTest(unittest.TestCase):
         agent = Agent("m", Tools(self.root, auto_approve=True))
         self.run_agent(agent, "double the total")
         self.assertEqual(len(fake.payloads), 3)
-        self.assertEqual(fake.payloads[2]["messages"][-1]["content"], localcode.VERIFY_PROMPT)
+        self.assertEqual(fake.payloads[2]["messages"][-1]["content"], tools.VERIFY_PROMPT)
 
     def test_malformed_tool_call_is_resent(self):
         bad = {"error": "error parsing tool call: raw='{\"path\": \"shop.py\"]', err=invalid character"}

@@ -178,7 +178,7 @@ with tempfile.TemporaryDirectory() as temp:
     launcher = appdata / "localcode" / "bin" / "localcode.cmd"
     source.mkdir(parents=True)
     launcher.parent.mkdir()
-    for name in ("localcode.py", "localcode_os.py", "localcode_ui.py"):
+    for name in ("localcode.py", "localcode_os.py", "localcode_ui.py", "tools.py"):
         shutil.copy2(REPO / name, source / name)
     launcher.write_text("@echo off\nrem localcode launcher, written by install.ps1.\n", encoding="ascii")
     readonly = source / "readonly"
