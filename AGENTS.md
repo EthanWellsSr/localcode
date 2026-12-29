@@ -7,7 +7,6 @@ localcode is a terminal coding agent for local Ollama models. The agent is in `l
 - Python 3.9+, standard library only. No dependencies.
 - Read the relevant code before changing it.
 - Run the unit tests with `python3 -m unittest discover -s tests -t .` after changing code, and add tests for new behavior.
-- `bench/` benchmarks models on realistic tasks (`python3 bench/run.py --help`); use it to check that a harness change helps small models.
 - For anything bigger than a one-line fix, or anything unclear, tell me what you understood and what you plan to change, then wait for my go-ahead.
 - Keep changes small and focused on what was asked.
 

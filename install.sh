@@ -133,7 +133,7 @@ fi
 
 say ""
 say "Done. Start localcode in a project folder:  cd your-project && localcode"
-say "On first run it offers to download a model if you have none. Update later with: localcode --update"
+say "If you have no models yet, download one with: ollama pull <model>. Update later with: localcode --update"
 if [ "${on_path:-yes}" = no ]; then
     say "$path_note"
 fi

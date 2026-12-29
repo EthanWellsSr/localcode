@@ -20,7 +20,7 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/EthanWellsSr/localcode/main/install.ps1 | iex
 ```
 
-Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running and to download the recommended model for your GPU memory if you have no models: `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` (about 9 GB to download), or `gemma4:12b-it-qat` (about 7 GB) on machines with less than about 11 GB for the GPU.
+Then run `localcode` in a project folder. The installer needs only Python 3.9 or newer, and says how to get it if it's missing (on Windows it offers to install it). It asks before installing [Ollama](https://ollama.com) if you don't have it. On first run, localcode offers to start Ollama if it isn't running, then asks which of your installed models to use. If you have none, download one with `ollama pull <model>`; the [Ollama library](https://ollama.com/library) lists them.
 
 localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. Run `localcode --uninstall` to remove a default installation.
 
@@ -100,7 +100,7 @@ Local models make mistakes that hosted ones rarely do. localcode catches the com
 - **Loops.** Repeating the same call, flipping a file between two versions, or a reply that starts repeating itself is noticed and stopped. Replies are capped at `LOCALCODE_MAX_OUTPUT` tokens.
 - **Stopping early.** A model that describes its first step without taking it is asked to go ahead. One that changed source files without running anything is asked once to test its change before it finishes.
 - **The environment.** The system prompt names the project's likely test command and says when only `python3` exists.
-- **GPU fit.** The model picker marks which models fit in your GPU memory, and localcode warns when a model is running partly on the CPU, which is several times slower.
+- **GPU fit.** localcode warns when a model is running partly on the CPU, which is several times slower.
 
 ## Output
 
@@ -184,7 +184,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 
 | Env var | Default |
 | --- | --- |
-| `LOCALCODE_MODEL` | the last model you picked, else `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` |
+| `LOCALCODE_MODEL` | the last model you picked; `/model` lists every model installed in Ollama |
 | `LOCALCODE_NUM_CTX` | the size picked in `/model` for that model, else `131072` (128k, or the model's maximum if smaller); setting it overrides the picker |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_NUM_GPU` | Ollama's choice; `999` puts every layer of the model on the GPU (see Model notes) |
@@ -236,15 +236,7 @@ localcode -m <model> --direct-tools
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 
-`/model` marks three recommended models, each for a different use:
-
-| model | use it for |
-|---|---|
-| `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M` | the default: fast and small, leaving room for a long context |
-| `gpt-oss:20b` | fast; it uses few tokens per task, so long sessions fill the context slowly |
-| `gemma4:26b-a4b-it-qat` | when part of the model must run on the CPU: with about 4B parameters active per token, it stays usable there |
-
-Install any of them with `ollama pull <model>`. With less than about 11 GB of GPU memory, localcode recommends `gemma4:12b-it-qat` on first run. Run `bench/` on your own machine to compare models there.
+`/model` lists the models installed in Ollama. Download more with `ollama pull <model>`.
 
 On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes, at a small cost in
 accuracy that varies by model. To turn it on, run
@@ -259,14 +251,4 @@ Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
 
 No runtime dependencies are needed.
 
-Run the unit tests with `python3 -m unittest discover -s tests -t .`. GitHub Actions runs them on Linux, macOS and Windows with Python 3.9 and 3.13, checks every benchmark task against its reference solution, and runs the installer smoke checks in `.github/workflows`.
-
-`bench/` measures how well models do real tasks with localcode: fixing a bug from a symptom, adding a feature across four files, a rename, answering a question about the code, a Node feature, and more. Each task has a starting repository and hidden tests that are copied in only after the agent finishes.
-
-```sh
-python3 bench/run.py --validate              # every grader fails on the start and passes with the solution
-python3 bench/run.py -m gemma4:26b-a4b-it-qat -n 3   # every task three times
-python3 bench/report.py                      # pass rates, time and tool errors per model
-```
-
-Each run keeps the agent's repository, output and a JSONL trace of every model turn and tool call (`LOCALCODE_TRACE`), which is how most of the safeguards above were found.
+Run the unit tests with `python3 -m unittest discover -s tests -t .`. GitHub Actions runs them on Linux, macOS and Windows with Python 3.9 and 3.13, and runs the installer smoke checks in `.github/workflows`.

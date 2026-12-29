@@ -135,6 +135,6 @@ if ((Get-Command ollama -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path
 
 Write-Host ""
 Write-Host "Done. Start localcode in a project folder:  cd your-project; localcode"
-Write-Host "On first run it offers to download a model if you have none. Update later with: localcode --update"
+Write-Host "If you have no models yet, download one with: ollama pull <model>. Update later with: localcode --update"
 if (-not $onPath) { Write-Host "Open a new terminal if the localcode command isn't found in this one." }
 }
