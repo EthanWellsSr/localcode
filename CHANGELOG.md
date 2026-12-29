@@ -10,7 +10,7 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - The status line's context use and speed update live while the model replies, and after compaction.
 - Compaction turns the model's thinking off (or to its lowest effort) for the summary, and retries once with twice the room if the summary comes back empty, instead of ending the task.
 - Ollama's XML tool-call parser errors ("XML syntax error ... unexpected EOF", seen with Qwen 3.5) are asked for again instead of ending the task.
-- The default model is now `hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M`. The first run offers the recommended model for your GPU memory, and `/model` marks which models fit the GPU.
+- `/model` lists every model installed in Ollama, without recommendations. There is no built-in default model: until you pick one, localcode asks, and one-shot runs need `-m` or `LOCALCODE_MODEL`. With no models installed, it says how to download one.
 - `read_file` reads a function, class or method by name (`symbol`), in one file or anywhere in the project. The repository map lists definitions with line numbers, ranks files by the request, and travels with the request so Ollama's prompt cache stays valid.
 - Edits that differ only in indentation, trailing spaces, copied line-number prefixes or separator spaces are matched; a miss shows the closest lines. Unified diffs and `*** Begin Patch` blocks are applied.
 - Malformed tool calls (truncated JSON, template literals, unknown tool or argument names, no arguments) are repaired or answered with an example. Invented absolute paths are mapped into the project.
@@ -20,11 +20,11 @@ Each version is a git tag. `localcode --version`, the header and `/status` show 
 - The system prompt names the project's likely test command and says when only `python3` exists.
 - Warn when a model runs partly on the CPU; show Ollama's error message, with a hint when a model doesn't fit in memory.
 - Add `/init` to write an `AGENTS.md` for a project, and show a `!` prompt in shell mode.
-- `/model` marks three recommended models with what each is best for: MiniCPM5 (the default, fastest, about 11 GB), `gpt-oss:20b` (fast, least context) and `gemma4:26b-a4b-it-qat` (partly on the CPU). `LOCALCODE_NUM_GPU=999` puts every layer on the GPU, and localcode suggests it when a model is just short of fitting. The README explains Ollama's quantized context cache.
+- `LOCALCODE_NUM_GPU=999` puts every layer on the GPU, and localcode suggests it when a model is just short of fitting. The README explains Ollama's quantized context cache.
 - Malformed tool calls that Ollama rejects are asked for again or repaired instead of ending the task: Gemma 4's own parser errors, and words written before a call's arguments.
 - A reply that is raw tool-call markup Ollama didn't parse is asked for again instead of being taken as the answer.
 - `write_file` and `apply_files` take off `read_file` line numbers copied into whole-file content.
-- Add unit tests, GitHub Actions on Linux, macOS and Windows, and `bench/` for benchmarking models on realistic tasks.
+- Add unit tests and GitHub Actions on Linux, macOS and Windows.
 - The tool implementations moved from `localcode.py` into their own module, `tools.py`. No behavior change; the agent, REPL and model clients stayed where they were.
 
 ## v1.6.0 — 2026-11-30

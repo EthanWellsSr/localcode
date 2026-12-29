@@ -1,6 +1,9 @@
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import localcode
 import tools
@@ -206,37 +209,35 @@ class OllamaErrorTest(unittest.TestCase):
         self.assertIn("LOCALCODE_NUM_CTX", message)
 
 
-class RecommendationTest(unittest.TestCase):
-    def test_picks_are_labelled_with_their_use(self):
-        self.assertIn("partly on the CPU", localcode.recommendation("gemma4:26b-a4b-it-qat", "x"))
-        self.assertIn("recommended: fast", localcode.recommendation("gpt-oss:20b", "x"))
-        self.assertIn("default", localcode.recommendation(localcode.DEFAULT_MODEL, localcode.DEFAULT_MODEL))
+class ModelPickerTest(unittest.TestCase):
+    INSTALLED = [{"name": "llama3:8b", "size": 5 * 10**9, "params": "8B", "tools": True},
+                 {"name": "gpt-oss:20b", "size": 13 * 10**9, "params": "20B", "tools": True}]
 
-    def test_recommended_for_gpu_memory(self):
-        saved = localcode._gpu
-        try:
-            localcode._gpu = (15.9, "16 GB NVIDIA GPU")
-            self.assertEqual(localcode.recommended_model()[0], localcode.DEFAULT_MODEL)
-            localcode._gpu = (8.0, "8 GB NVIDIA GPU")
-            self.assertEqual(localcode.recommended_model()[0], "gemma4:12b-it-qat")
-        finally:
-            localcode._gpu = saved
+    def test_lists_every_installed_model_without_recommendations(self):
+        shown = []
+        with mock.patch.object(localcode, "model_details", return_value=self.INSTALLED):
+            picked = localcode.pick_model("gpt-oss:20b", chooser=lambda rows, start, title: shown.extend(rows) or 0)
+        self.assertEqual(picked, "llama3:8b")
+        self.assertEqual([row.split()[0] for row in shown], ["llama3:8b", "gpt-oss:20b"])
+        self.assertTrue(shown[1].endswith("(current)"))
+        for row in shown:
+            self.assertNotRegex(row, "recommended|GPU|CPU")
 
-    def test_best_fit_is_still_marked(self):
-        self.assertEqual(localcode.recommendation("gemma4:12b-it-qat", "gemma4:12b-it-qat"), "  · recommended")
-        self.assertEqual(localcode.recommendation("llama3:8b", "gemma4:12b-it-qat"), "")
+    def start(self, installed):
+        """The message localcode exits with for a one-shot prompt when no model was ever picked."""
+        with mock.patch.object(localcode, "list_models", return_value=installed), \
+                mock.patch.object(localcode, "load_state", return_value={}), \
+                mock.patch.object(localcode, "OPENAI", False), \
+                mock.patch.dict(os.environ), mock.patch.object(sys, "argv", ["localcode", "hi"]):
+            os.environ.pop("LOCALCODE_MODEL", None)
+            with self.assertRaises(SystemExit) as stopped:
+                localcode.main()
+        return str(stopped.exception)
 
+    def test_no_model_picked_yet_names_the_installed_ones(self):
+        message = self.start(["gpt-oss:20b", "llama3:8b"])
+        self.assertIn("No model is chosen yet", message)
+        self.assertIn("gpt-oss:20b, llama3:8b", message)
 
-class FitsGpuTest(unittest.TestCase):
-    def test_room_for_a_64k_context(self):
-        saved, saved_ctx = localcode._gpu, localcode.NUM_CTX
-        try:
-            localcode.set_context(65536)
-            localcode._gpu = (15.9, "16 GB NVIDIA GPU")
-            self.assertTrue(localcode.fits_gpu(13 * 10**9))  # gpt-oss:20b fits a 16 GB card at 64k
-            self.assertFalse(localcode.fits_gpu(15 * 10**9))  # gemma4:26b leaves a little on the CPU
-            localcode._gpu = (0.0, "no GPU found")
-            self.assertIsNone(localcode.fits_gpu(10**9))
-        finally:
-            localcode._gpu = saved
-            localcode.set_context(saved_ctx)
+    def test_no_models_installed_says_how_to_get_one(self):
+        self.assertIn("ollama pull", self.start([]))

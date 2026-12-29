@@ -6,3 +6,5 @@ build/
 RTX 5060 Ti - Micro Center.txt
 .aider*
 docs/linux-gpu-handoff.md
+# Local model benchmarks: results only apply to the machine they ran on
+bench/

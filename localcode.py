@@ -68,7 +68,6 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-DEFAULT_MODEL = "hf.co/openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M"
 VERSION = "1.6.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
@@ -85,7 +84,7 @@ MAX_REPAIR_ATTEMPTS = 5  # /repair: model fixes before it gives up
 REPEAT_LIMIT = 3  # the same tool call this many times with no file changes in between is a loop
 SHOW_THINKING = os.environ.get("LOCALCODE_SHOW_THINKING") == "1"  # else collapsed to "Thought for Ns"
 REPO_MAP_BUDGET = 6000
-TRACE_PATH = os.environ.get("LOCALCODE_TRACE")  # JSONL log of model turns and tool calls, for benchmarks
+TRACE_PATH = os.environ.get("LOCALCODE_TRACE")  # JSONL log of model turns and tool calls
 
 
 def trace(event, **fields):
@@ -991,7 +990,7 @@ class Agent:
                           "of its speed. It nearly fits: LOCALCODE_NUM_GPU=999 puts all of it on the GPU if the card "
                           "has room."))
                 trace("placement", gpu_share=round(share, 3))
-            elif share is not None and share < 0.98 and self.model != recommended_model()[0]:
+            elif share is not None and share < 0.98:
                 where = "entirely on the CPU" if share < 0.02 else f"{100 - round(share * 100)}% on the CPU"
                 print(yellow(f"  ! {self.model} doesn't fit in GPU memory and is running {where}, which is "
                              "several times slower.") + dim(f" Try a smaller model (/model), or a smaller context "
@@ -1342,32 +1341,6 @@ def model_details():
     return details
 
 
-
-
-def gpu_memory():
-    """(GB a model can use on the GPU, description), best effort: Apple silicon shares RAM with the GPU (macOS
-    lets the GPU wire about two thirds of it on smaller machines), NVIDIA cards report their own memory, and
-    anything else runs models on the CPU from RAM."""
-    try:
-        if sys.platform == "darwin":
-            ram = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
-                                     timeout=5).stdout) / 2**30
-            arm = subprocess.run(["sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True,
-                                 timeout=5).stdout.strip() == "1"
-            if arm:
-                return ram * (0.67 if ram <= 36 else 0.75), f"{ram:.0f} GB unified memory"
-            return 0.0, f"{ram:.0f} GB RAM, no GPU Ollama can use"
-        if shutil.which("nvidia-smi"):
-            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                                 capture_output=True, text=True, timeout=10).stdout
-            sizes = [int(x) / 1024 for x in out.split() if x.strip().isdigit()]
-            if sizes:
-                return max(sizes), f"{max(sizes):.0f} GB NVIDIA GPU"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return 0.0, "no GPU found"
-
-
 def gpu_share(model):
     """The share of a loaded model in GPU memory (0-1), or None when Ollama doesn't have it loaded. An
     OpenAI-style server doesn't say, so None."""
@@ -1515,69 +1488,14 @@ def thinking_label(agent):
     return think_label(agent.think, [agent.think]).split(" · ")[0] if agent.think else "Model default"
 
 
-# Recommended model for each amount of GPU memory (GB), largest first. MiniCPM5 takes
-# about 11 GB at a 64k context; below that, gemma4:12b.
-RECOMMENDED = [(11, DEFAULT_MODEL, 9), (0, "gemma4:12b-it-qat", 7)]
-
-
-# Models that /model marks as recommended, each for its own use.
-PICKS = {
-    DEFAULT_MODEL: "the default; fastest, about 11 GB",
-    "gemma4:26b-a4b-it-qat": "best when partly on the CPU",
-    "gpt-oss:20b": "fast, uses the least context",
-}
-
-
-def recommended_model():
-    """(model, download size in GB, why) for this machine's GPU memory."""
-    global _gpu
-    if _gpu is None:
-        _gpu = gpu_memory()
-    budget, description = _gpu
-    for need, model, size in RECOMMENDED:
-        if budget >= need:
-            return model, size, description
-    return RECOMMENDED[-1][1], RECOMMENDED[-1][2], description
-
-
-_gpu = None
-
-
-def fits_gpu(size_bytes):
-    """Whether a model of this size, plus room for the context, fits in GPU memory; None if there's no GPU.
-
-    About 2 GB at 64k: gpt-oss:20b and gemma4:26b mostly use sliding-window attention, and their
-    whole context cache took 0.2-0.7 GB at 32k-64k, with Ollama's compute buffers on top."""
-    global _gpu
-    if _gpu is None:
-        _gpu = gpu_memory()
-    budget = _gpu[0]
-    return None if not budget else size_bytes / 2**30 + 2.0 * NUM_CTX / 65536 <= budget
-
-
-def recommendation(name, best):
-    """The /model label for a recommended model: one of PICKS, or the best fit for this machine's GPU memory."""
-    if name in PICKS:
-        return f"  · recommended: {PICKS[name]}"
-    return "  · recommended" if name == best else ""
-
-
 def pick_model(current, chooser=pick):
     models = model_details()
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
 
-    def placement(m):
-        if m["size"] is None:
-            return ""
-        fits = fits_gpu(m["size"])
-        return "" if fits is None else ("  · fits GPU" if fits else "  · partly on CPU")
-
-    best = recommended_model()[0]
     rows = [(f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
              if m["size"] is not None else abbreviate(m["name"], width))
             + ("  (current)" if m["name"] == current else "")
-            + ("" if m["tools"] else "  · text fallback") + placement(m)
-            + recommendation(m["name"], best) for m in models]
+            + ("" if m["tools"] else "  · text fallback") for m in models]
     names = [m["name"] for m in models]
     i = chooser(rows, names.index(current) if current in names else 0,
              f"Choose your {'' if OPENAI else 'Ollama '}model · type a name, size, or capability to filter")
@@ -2935,38 +2853,10 @@ def start_ollama():
     return False
 
 
-def pull_model(name):
-    """Download a model through Ollama with a progress line. Returns whether it finished."""
-    print(dim(f"Downloading {name}. Ctrl-C stops; running this again resumes."))
-    shown = ""
-    try:
-        for event in ollama("/api/pull", {"model": name, "stream": True}, stream=True):
-            if event.get("error"):
-                print("\n" + red(f"Download failed: {event['error']}"))
-                return False
-            total, done = event.get("total"), event.get("completed")
-            line = (f"  {event.get('status', '')}"
-                    + (f"  {done / 1e9:5.1f} / {total / 1e9:.1f} GB  {100 * done // total:3d}%" if total and done else ""))
-            if line != shown:
-                print("\r\033[2K" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
-                shown = line
-            if event.get("status") == "success":
-                print("\n" + green(f"✓ {name} is ready."))
-                return True
-    except KeyboardInterrupt:
-        print("\n" + yellow("Download stopped.") + f" Run `ollama pull {name}` or localcode again to resume.")
-        return False
-    except (urllib.error.URLError, OSError) as error:
-        print("\n" + red(f"Download failed: {error}"))
-        return False
-    print()
-    return False
-
-
 def main():
     ap = argparse.ArgumentParser(prog="localcode", description="Coding agent for local Ollama models")
     ap.add_argument("prompt", nargs="*", help="run one task and exit")
-    ap.add_argument("-m", "--model", help="model to use (default: last one picked, else " + DEFAULT_MODEL + ")")
+    ap.add_argument("-m", "--model", help="model to use (default: the last one picked)")
     ap.add_argument("-C", "--cwd", default=".", help="project directory")
     ap.add_argument("--auto", dest="auto", action="store_true", default=True,
                     help="approve safe actions; this is the default")
@@ -3023,22 +2913,17 @@ def main():
                 sys.exit(1)
             installed = list_models()
     if not installed:
-        suggested, size, machine = recommended_model()
-        if not ask_yes(f"No models are installed yet. For this machine ({machine}) localcode recommends {suggested} "
-                       f"(about {size} GB). Download it now?"):
-            sys.exit(red("No models installed.") + f" Download one with `ollama pull {suggested}`.")
-        if not pull_model(suggested):
-            sys.exit(1)
-        installed = list_models()
-        if not args.model and not os.environ.get("LOCALCODE_MODEL") and not load_state().get("model"):
-            save_state(model=suggested)
-    # -m flag, then LOCALCODE_MODEL, then the model picked last time, then the built-in default
-    model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model") or DEFAULT_MODEL
+        sys.exit(red("No models are installed in Ollama.") + " Download one with `ollama pull <model>` "
+                 "(https://ollama.com/library lists them), then start localcode again.")
+    # -m flag, then LOCALCODE_MODEL, then the model picked last time; otherwise the user picks one
+    model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model")
     if model not in installed:
+        offered = "offered by the model server" if OPENAI else "installed"
+        problem = f"Model {model} isn't {offered}." if model else "No model is chosen yet."
         if args.prompt or not sys.stdin.isatty():
-            sys.exit(red(f"Model {model} isn't {'offered by the model server' if OPENAI else 'installed'}. "
-                         f"{'Offered' if OPENAI else 'Installed'}: {', '.join(installed)}"))
-        print(yellow(f"Model {model} isn't {'offered by the model server' if OPENAI else 'installed'}."))
+            sys.exit(red(problem) + ("" if model else " Choose one with -m.")
+                     + f" {'Offered' if OPENAI else 'Installed'}: {', '.join(installed)}")
+        print(yellow(problem))
         model = pick_model(None)
         if not model:
             return

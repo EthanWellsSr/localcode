@@ -213,7 +213,7 @@ class PlacementTest(AgentTest):
         out = io.StringIO()
         try:
             with redirect_stdout(out):
-                Agent(localcode.DEFAULT_MODEL, Tools(self.root, auto_approve=True)).run("hi")
+                Agent("test-model", Tools(self.root, auto_approve=True)).run("hi")
         finally:
             localcode.NUM_GPU = saved
         self.assertIn("LOCALCODE_NUM_GPU=999", out.getvalue())
