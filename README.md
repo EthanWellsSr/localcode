@@ -58,13 +58,28 @@ localcode --version
 
 ## Tools the model gets
 
-`read_file`, `read_files` (several files in one call), `write_file`, `edit_file`, `apply_files`, `list_dir`, `glob`, `search`, `diff`, `bash`, `web_fetch`.
+`read_file`, `read_files` (several files in one call), `write_file`, `edit_file`, `apply_files`, `list_dir`, `glob`, `search`, `diff`, `bash`, `web_search`, `web_fetch`.
 
 `read_file` also reads a function, class or method by name: `{"symbol": "Cart.total"}` finds it anywhere in the project, or in one file with `path`. This saves small models from paging through long files to find one definition. When a long file is cut short, the reply lists the file's other definitions with their line numbers.
 
 Use `search` to find text or regex matches in project files. Use `diff` to inspect Git status and tracked changes compared with `HEAD`; it lists untracked files for follow-up with `read_file`.
 
-`web_fetch` loads an http or https page and gives the model its readable text: scripts, styles and menus are dropped, and only the page's main content is kept when it marks one. Headings, lists, links and code blocks come through as Markdown. JSON and plain text pass through unchanged, and long pages come in parts. It only fetches pages; it can't search the web. On macOS it uses the system's root certificates if your Python install doesn't have its own.
+### Web search and page fetching
+
+Ask localcode to “Search the web for the official Python urllib.parse documentation and cite the source.” The model uses `web_search` to find titles, URLs and snippets, then `web_fetch` to read relevant pages. The existing `search` tool searches project files.
+
+By default, localcode queries [SearXNG](https://docs.searxng.org/dev/search_api.html) at `http://127.0.0.1:8888`. Run it separately with `json` enabled in `search.formats`, or select a provider below. SearXNG forwards searches to its configured engines. Some may block a query while others return results. Localcode never switches providers automatically.
+
+- Set `LOCALCODE_SEARCH_PROVIDER=brave` and `BRAVE_API_KEY` for [Brave Search](https://api-dashboard.search.brave.com/app/documentation/web-search/get-started).
+- Set `LOCALCODE_SEARCH_PROVIDER=ollama` and `OLLAMA_API_KEY` for [Ollama web search](https://docs.ollama.com/capabilities/web-search). This sends queries to ollama.com even when inference runs locally.
+
+Run `/status` to see the selected provider. If localcode cannot reach SearXNG, check that the service is running and set `LOCALCODE_SEARXNG_URL` to its base URL without `/search`. A running search service is only needed for `web_search`. You can still fetch a known URL directly.
+
+Search providers receive the query. Keep private information out of searches. Use `--no-auto` to review outgoing queries and URLs. Identical searches reuse results for five minutes in memory, up to 32 entries. `/clear` empties the cache.
+
+`web_fetch` loads an http or https page and gives the model its readable text: scripts, styles and menus are dropped, and only the page's main content is kept when it marks one. Headings, lists, links and code blocks come through as Markdown. JSON and plain text pass through unchanged, and long pages come in parts. When it encounters a Google search URL, a recognized CAPTCHA or an HTTP 403 or 429 response, it suggests using `web_search` to find another source. On macOS it uses the system's root certificates if your Python install doesn't have its own.
+
+### File handling and verification
 
 Long files are returned in pages with the exact `offset` to read next. If the model repeats a read on an unchanged file, localcode returns the requested lines again so the model can use them directly. Asking for more lines, or reading again after a failed edit, returns the text.
 
@@ -78,9 +93,9 @@ localcode --check './node_modules/.bin/tsc --noEmit' 'Update the announcements s
 
 Use `--stop-on-pass` with `--check` when the checks cover the whole request. localcode checks after each turn that edits files with its editing tools and finishes as soon as every check passes. A syntax check alone can pass before the requested behavior is complete.
 
-Writes, edits, shell commands and web fetches show a diff, the command or the URL and ask before running: `[Y]es / [n]o / [a]lways for this tool`. Enter accepts; `a` remembers that tool for the current session. The status line shows the approval mode; `/status` also lists tools you've allowed for the session.
+Writes, edits, shell commands, web searches and fetches show a diff, command, query or URL and ask before running: `[Y]es / [n]o / [a]lways for this tool`. Enter accepts; `a` remembers that tool for the current session. The status line shows the approval mode; `/status` also lists tools you've allowed for the session.
 
-Auto mode is on by default. It approves actions that are clearly safe and still asks about the rest. It approves writes and edits inside the project (but not in `.git`), web fetches, and commands that only read (`ls`, `cat`, `grep`, `find`, …), git queries (`status`, `diff`, `log`, `show`, …), `git add`, `git commit` with a message, and test or build runs (`pytest`, `npm test`, `cargo test`, `go test`, `make test`, …), chained with `&&`, `||`, `;` or `|`. A plain `git push` (optionally `-u origin <branch>`) is approved only when your own latest message asks to push, such as "commit and push"; the model deciding to push by itself still asks. It still asks about anything that names a path outside the project, uses redirects, `$` variables or command substitution, force-pushes, deletes branches or tags, amends commits, deletes files, installs, or runs other scripts. Reading, listing or searching files outside the project asks in every mode except `/yolo`, since a web fetch could otherwise send what was read elsewhere. Use `--no-auto` or `/auto` to turn auto mode off. Test runs execute your project's code, so use localcode only in projects you trust.
+Auto mode is on by default. It approves actions that are clearly safe and still asks about the rest. It approves writes and edits inside the project (but not in `.git`), web searches and fetches, and commands that only read (`ls`, `cat`, `grep`, `find`, …), git queries (`status`, `diff`, `log`, `show`, …), `git add`, `git commit` with a message, and test or build runs (`pytest`, `npm test`, `cargo test`, `go test`, `make test`, …), chained with `&&`, `||`, `;` or `|`. A plain `git push` (optionally `-u origin <branch>`) is approved only when your own latest message asks to push, such as "commit and push"; the model deciding to push by itself still asks. It still asks about anything that names a path outside the project, uses redirects, `$` variables or command substitution, force-pushes, deletes branches or tags, amends commits, deletes files, installs, or runs other scripts. Reading, listing or searching files outside the project asks in every mode except `/yolo`, since a web fetch could otherwise send what was read elsewhere. Use `--no-auto` or `/auto` to turn auto mode off. Test runs execute your project's code, so use localcode only in projects you trust.
 
 `--yolo` (or `/yolo`) approves everything, including risky commands.
 
@@ -211,6 +226,8 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | `LOCALCODE_VERIFY_NUDGE` | on; `0` stops asking the model to test its changes before finishing |
 | `LOCALCODE_API` | `ollama`; `openai` talks to an OpenAI-style server instead (see below) |
 | `LOCALCODE_BASE_URL` | `http://localhost:8080/v1`: where the OpenAI-style server's API starts, `/v1` included |
+| `LOCALCODE_SEARCH_PROVIDER` | `searxng`, also supports `brave` and `ollama` independently of your model server |
+| `LOCALCODE_SEARXNG_URL` | `http://127.0.0.1:8888` (base URL without `/search`) |
 | `LOCALCODE_API_KEY` | none; sent as a bearer token to the OpenAI-style server |
 
 `/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model.

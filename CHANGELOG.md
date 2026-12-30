@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.11.0 — 2026-12-29
+
+- Find sources with `web_search` using local SearXNG or optional Brave and Ollama search APIs. Search results include URLs and are cached in memory for five minutes. `web_fetch` flags common access challenges and directs the model to other sources.
+
 ## v1.10.0 — 2026-12-29
 
 - Attach one local PNG, JPEG or WebP file copied from Windows Explorer or macOS Finder with Ctrl+V or `/image`.

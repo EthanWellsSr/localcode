@@ -18,6 +18,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -178,6 +179,68 @@ def page_text(body, content_type, url):
         parser.close()
         return " ".join(parser.title.split()), parser.text()
     return "", body.strip()
+
+
+def search_request(provider, query, count):
+    """Only the configured provider receives its key, never redirect targets."""
+    if provider == "searxng":
+        base = os.getenv("LOCALCODE_SEARXNG_URL", "http://127.0.0.1:8888").rstrip("/")
+        parts = urllib.parse.urlsplit(base)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment or parts.username:
+            raise ValueError("LOCALCODE_SEARXNG_URL must be an HTTP(S) base URL without credentials or query.")
+        req = urllib.request.Request(base + "/search?" + urllib.parse.urlencode({"q": query, "format": "json"}))
+    elif provider == "brave":
+        key = os.getenv("BRAVE_API_KEY", "").strip()
+        if not key:
+            raise ValueError("Set BRAVE_API_KEY for Brave Search.")
+        params = urllib.parse.urlencode({"q": query, "count": count})
+        req = urllib.request.Request("https://api.search.brave.com/res/v1/web/search?" + params)
+        req.add_unredirected_header("X-Subscription-Token", key)
+    elif provider == "ollama":
+        key = os.getenv("OLLAMA_API_KEY", "").strip()
+        if not key:
+            raise ValueError("Set OLLAMA_API_KEY for Ollama web search.")
+        data = json.dumps({"query": query, "max_results": count}).encode()
+        req = urllib.request.Request("https://ollama.com/api/web_search", data=data)
+        req.add_header("Content-Type", "application/json")
+        req.add_unredirected_header("Authorization", "Bearer " + key)
+    else:
+        raise ValueError("Set LOCALCODE_SEARCH_PROVIDER to searxng, brave or ollama.")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", f"localcode/{VERSION}")
+    return req
+
+
+def search_results(data, provider, count):
+    if provider == "brave" and isinstance(data, dict):
+        data = data.get("web")
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        return "Error: unexpected search response. Check the provider's JSON API."
+    results, seen = [], set()
+    for item in data["results"]:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or url in seen or not re.fullmatch(r"https?://[^\s\x00-\x1f]{1,1500}", url):
+            continue
+        seen.add(url)
+        title = " ".join(str(item.get("title") or "Untitled").split())[:180]
+        snippet = " ".join(str(item.get("content") or item.get("description") or "").split())[:500]
+        results.append(f"{len(results)+1}. {title}\n{url}\n{snippet}")
+        if len(results) >= count:
+            break
+    if not results and data.get("unresponsive_engines"):
+        return "Error: no results and some upstream search engines were blocked or unavailable."
+    return "\n\n".join(results) or "No web results found."
+
+
+def blocked_page(url, title, text):
+    parts = urllib.parse.urlsplit(url)
+    return ((parts.hostname == "www.google.com" and parts.path.startswith("/sorry/"))
+            or title.lower().strip() in ("just a moment...", "captcha", "attention required! | cloudflare")
+            or any(marker in text[:1200].lower() for marker in (
+                "our systems have detected unusual traffic from your computer network",
+                "verify you are human by completing", "please complete the captcha below")))
 
 
 # ---------------------------------------------------------------- tools
@@ -575,7 +638,7 @@ def _safe_git_push(args):
     return (len(args) <= 2 and all(not a.startswith(("-", "+")) and ":" not in a for a in args))
 
 
-READ_ONLY_TOOLS = {"read_file", "read_files", "list_dir", "glob", "search", "diff", "web_fetch"}
+READ_ONLY_TOOLS = {"read_file", "read_files", "list_dir", "glob", "search", "diff", "web_search", "web_fetch"}
 PLAN_REFUSAL = ("Not run: plan mode is on, so you can only read and search. Reply with what you understood and "
                 "your plan; the user turns plan mode off with /plan when they want you to make changes.")
 PLAN_NOTE = ("Plan mode is on: you can read files, search and run read-only commands, but nothing that changes "
@@ -671,6 +734,7 @@ class Tools:
         self.auto_approve = auto_approve  # /yolo: approve everything
         self.auto = auto  # /auto: approve what looks safe, ask about the rest
         self.always = set()  # tool names approved for the rest of the session
+        self.search_cache = {}
         self.seen = {}  # (path, offset) -> (mtime, last line shown, last line asked for) for the repeat-read guard
         self.full_reads = {}  # path -> fingerprint of the full file returned in this request
         self.repair_reads = {}  # path -> fingerprint already included in an edit error
@@ -801,6 +865,7 @@ class Tools:
     def forget(self):
         """Drop file history when clearing the conversation."""
         self.seen.clear()
+        self.search_cache.clear()
         self.full_reads.clear()
         self.repair_reads.clear()
         self.applied_edits.clear()
@@ -1374,11 +1439,51 @@ class Tools:
         except OSError as e:
             return f"Error: couldn't run the command: {e}"
 
+    def web_search(self, query, count=5):
+        query = " ".join(query.split()) if isinstance(query, str) else ""
+        if not query or len(query) > 1000 or any(not c.isprintable() for c in query):
+            return "Error: provide a web search query of 1 to 1000 printable characters."
+        count = max(1, min(10, int(count)))
+        provider = os.getenv("LOCALCODE_SEARCH_PROVIDER", "searxng").strip().lower()
+        print(dim(f"  ↗ {provider}: {query}"))
+        try:
+            req = search_request(provider, query, count)
+        except ValueError as error:
+            return f"Error: {error}"
+        key = (provider, req.full_url, query, count)
+        cached = self.search_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 300:
+            return cached[1]
+        if not self.confirm("web_search", "", safe=True):
+            return "User denied the request."
+        try:
+            with urllib.request.urlopen(req, timeout=WEB_TIMEOUT, context=web_context()) as resp:
+                raw = resp.read(WEB_MAX_BYTES + 1)
+            if len(raw) > WEB_MAX_BYTES:
+                return "Error: search response too large."
+            result = search_results(json.loads(raw), provider, count)
+        except urllib.error.HTTPError as error:
+            error.close()
+            if provider == "searxng" and error.code == 403:
+                return "Error: SearXNG denied search. Check that search.formats includes json."
+            return f"Error: {provider} search returned HTTP {error.code}. Do not repeat this query."
+        except (ValueError, OSError) as error:
+            hint = " Check LOCALCODE_SEARXNG_URL and enable JSON output." if provider == "searxng" else ""
+            return f"Error: {provider} search failed: {error}.{hint}"
+        if not result.startswith("Error:"):
+            self.search_cache.pop(key, None)
+            if len(self.search_cache) >= 32:
+                self.search_cache.pop(next(iter(self.search_cache)))
+            self.search_cache[key] = (time.monotonic(), result)
+        return result
+
     def web_fetch(self, url, start=0):
         url = (url or "").strip()
         parts = urllib.parse.urlparse(url)
         if parts.scheme not in ("http", "https") or not parts.netloc:
             return "Error: url must be a full http:// or https:// address"
+        if parts.path.rstrip("/") == "/search" and re.fullmatch(r"(?:www\.)?google\.[a-z.]+", parts.hostname or ""):
+            return "Error: use web_search(query) instead of fetching a Google search page."
         print(dim(f"  ↗ {url}"))
         if not self.confirm("web_fetch", "", safe=True):
             return "User denied the request."
@@ -1391,6 +1496,9 @@ class Tools:
                 final, kind = resp.geturl(), resp.headers.get_content_type()
                 charset = resp.headers.get_content_charset() or "utf-8"
         except urllib.error.HTTPError as e:
+            e.close()
+            if e.code in (403, 429):
+                return f"Error: HTTP {e.code} blocked or rate-limited. Use web_search to find another source."
             return f"Error: HTTP {e.code} {e.reason} from {url}"
         except (urllib.error.URLError, OSError, ValueError) as e:
             return f"Error: couldn't fetch {url}: {getattr(e, 'reason', e)}"
@@ -1403,6 +1511,8 @@ class Tools:
         except LookupError:
             body = data[:WEB_MAX_BYTES].decode("utf-8", errors="replace")
         title, text = page_text(body, kind, final)
+        if kind in ("text/html", "application/xhtml+xml") and blocked_page(final, title, text):
+            return "Error: CAPTCHA or access challenge. Use web_search to find another source."
         start = max(0, int(start or 0))
         if text and start >= len(text):
             return f"Error: start={start} is past the end of the page ({len(text)} chars)"
@@ -1461,7 +1571,7 @@ TOOL_NAME_ALIASES = {
     "grep": "search", "rg": "search", "search_files": "search", "find": "glob", "find_files": "glob",
     "ls": "list_dir", "list_files": "list_dir", "list_directory": "list_dir",
     "shell": "bash", "run": "bash", "exec": "bash", "terminal": "bash", "run_command": "bash", "execute": "bash",
-    "fetch": "web_fetch", "git_diff": "diff",
+    "fetch": "web_fetch", "search_web": "web_search", "git_diff": "diff",
 }
 ARG_ALIASES = {
     "*": {"file_path": "path", "filepath": "path", "file": "path", "filename": "path", "file_name": "path"},
@@ -1480,6 +1590,7 @@ ARG_ALIASES = {
     "glob": {"glob": "pattern", "query": "pattern", "name": "pattern", "dir": "path", "directory": "path"},
     "list_dir": {"dir": "path", "directory": "path", "folder": "path"},
     "bash": {"cmd": "command", "script": "command", "shell": "command", "commands": "command"},
+    "web_search": {"q": "query", "max_results": "count"},
     "web_fetch": {"link": "url", "href": "url", "uri": "url"},
 }
 END_ALIASES = ("end_line", "line_end", "end", "to_line", "last_line")
@@ -1569,6 +1680,9 @@ TOOL_SCHEMAS = [
            {"path": {"type": "string", "description": "project-relative file or directory; defaults to the project"}}, []),
     schema("bash", f"Run a {SHELL_LABEL} command in the project directory. Use for tests, git, builds.",
            {"command": S, "timeout": {"type": "integer"}}, ["command"]),
+    schema("web_search", "Search the public web for sources. Returns titles, URLs and snippets. "
+           "Use web_fetch for the relevant pages. Never include secrets or private data.",
+           {"query": S, "count": {"type": "integer", "description": "1 to 10 results, default 5"}}, ["query"]),
     schema("web_fetch", "Fetch a web page (http or https) and return its readable text, for docs, API "
            "references, changelogs or issues. Long pages come back in parts; the result says which start "
            "to pass to continue.",
