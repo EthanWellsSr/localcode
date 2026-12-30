@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.10.0 — 2026-12-29
+
+- Attach one local PNG, JPEG or WebP file copied from Windows Explorer or macOS Finder with Ctrl+V or `/image`.
+
 ## v1.9.0 — 2026-12-29
 
 - Attach an image copied from a Linux file manager with Ctrl+V or `/image`. Use `wl-clipboard` on Wayland or `xclip` on X11.

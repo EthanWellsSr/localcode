@@ -69,7 +69,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -1352,10 +1352,17 @@ if (image) print(GLib.base64_encode(image.save_to_bufferv("png", [], [])[1]));
 """
 
 
-# Both helpers return base64 PNG so the terminal never handles binary clipboard data.
+# Prefer file-manager selections over preview pixels. Otherwise return a base64 PNG.
 WINDOWS_PASTE = """
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
+$files = [System.Windows.Forms.Clipboard]::GetFileDropList()
+if ($files.Count -gt 0) {
+    foreach ($path in $files) {
+        [Console]::WriteLine(([Uri]$path).AbsoluteUri)
+    }
+    exit 0
+}
 Add-Type -AssemblyName System.Drawing
 $image = [System.Windows.Forms.Clipboard]::GetImage()
 if ($null -ne $image) {
@@ -1374,6 +1381,13 @@ MAC_PASTE = """
 ObjC.import('AppKit')
 function run() {
     const board = $.NSPasteboard.generalPasteboard
+    const items = board.pasteboardItems
+    const files = []
+    for (let i = 0; i < items.count; i++) {
+        const url = items.objectAtIndex(i).stringForType($('public.file-url'))
+        if (!url.isNil()) files.push(ObjC.unwrap(url))
+    }
+    if (files.length) return files.join('\\n')
     let png = board.dataForType($.NSPasteboardTypePNG)
     if (!png.isNil()) return ObjC.unwrap(png.base64EncodedStringWithOptions(0))
     const tiff = board.dataForType($.NSPasteboardTypeTIFF)
@@ -1392,8 +1406,12 @@ def copied_image_file(data):
     if len(uris) != 1:
         raise ValueError("Copy one image file at a time.")
     uri = urllib.parse.urlsplit(uris[0])
-    path = Path(urllib.parse.unquote(uri.path))
+    try:
+        path = Path(urllib.request.url2pathname(uri.path))
+    except OSError as error:
+        raise ValueError("Invalid clipboard file path.") from error
     if (uri.scheme != "file" or uri.netloc not in ("", "localhost") or not path.is_absolute()
+            or (WINDOWS and not re.fullmatch(r"[A-Za-z]:", path.drive))
             or uri.query or uri.fragment or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp")):
         raise ValueError("Copy a local PNG, JPEG or WebP file.")
     try:
@@ -1425,7 +1443,8 @@ def clipboard_image():
         except (OSError, subprocess.TimeoutExpired):
             continue
         if result.returncode == 0 and result.stdout:
-            if command[-1] == "text/uri-list":
+            desktop_file = command[-1] in (WINDOWS_PASTE, MAC_PASTE) and result.stdout.startswith(b"file:")
+            if command[-1] == "text/uri-list" or desktop_file:
                 return copied_image_file(result.stdout)
             if command[0] in ("wl-paste", "xclip"):
                 return encode_image(result.stdout)
@@ -1462,7 +1481,7 @@ Keys:
   /          suggest commands (↑/↓ to choose, Tab to complete, Enter to run, Esc to close)
   ↑/↓        step through past entries
   PgUp/PgDn  scroll the conversation (mouse wheel also works)
-  Ctrl-V     attach a clipboard image (full-screen mode)
+  Ctrl-V     attach a screenshot or one copied image file (full-screen mode)
   Ctrl-R     search prompt history without sending it
   Shift-Enter insert a new line (Enter sends)
   Ctrl-D     quit on an empty line

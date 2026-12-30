@@ -1,5 +1,7 @@
 import base64
 import io
+import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -84,6 +86,52 @@ class ImageTests(unittest.TestCase):
                       "/tmp/a.png", uri + "\n" + uri, "file:///tmp/missing.txt"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 lc.copied_image_file(value.encode())
+
+    def test_explorer_and_finder_paste(self):
+        path = self.root / "café #1.PNG"
+        path.write_bytes(PNG)
+        uri = path.as_uri().encode()
+        for platform, helper in (("win32", "powershell.exe"), ("darwin", "/usr/bin/osascript")):
+            with self.subTest(platform=platform), patch("sys.platform", platform), \
+                    patch("shutil.which", return_value=helper), patch("subprocess.run") as run:
+                screen = lc.Screen(self.agent)
+                screen.buf, screen.pos = list("draft"), 2
+                run.return_value = Mock(returncode=0, stdout=uri + b"\r\n")
+                screen._handle_key("\x16", [])
+                self.assertEqual(screen.images, [base64.b64encode(PNG).decode()])
+                self.assertEqual((screen.text(), screen.pos), ("draft", 2))
+                run.return_value.stdout = uri + b"\n" + uri
+                with self.assertRaisesRegex(ValueError, "one image"):
+                    lc.clipboard_image()
+                run.return_value.stdout = b"file://remote/share/photo.png"
+                with self.assertRaisesRegex(ValueError, "local PNG"):
+                    lc.clipboard_image()
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows PowerShell")
+    def test_windows_file_drop_helper(self):
+        # Use a private DataObject so the test never replaces the desktop clipboard.
+        path = self.root / "a b.png"
+        quoted = str(path).replace("'", "''")
+        script = lc.WINDOWS_PASTE.replace(
+            "$files = [System.Windows.Forms.Clipboard]::GetFileDropList()",
+            f"""$data = New-Object System.Windows.Forms.DataObject
+$paths = New-Object System.Collections.Specialized.StringCollection
+[void]$paths.Add('{quoted}')
+$data.SetFileDropList($paths)
+$files = $data.GetFileDropList()""")
+        with patch.object(lc, "WINDOWS_PASTE", script):
+            self.assertEqual(base64.b64decode(lc.clipboard_image()), PNG)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppKit")
+    def test_finder_file_url_helper(self):
+        path = self.root / "a b.png"
+        script = lc.MAC_PASTE.replace(
+            "const board = $.NSPasteboard.generalPasteboard",
+            f"""const board = $.NSPasteboard.pasteboardWithUniqueName
+    const file = $.NSURL.fileURLWithPath($({json.dumps(str(path))}))
+    board.writeObjects($([file]))""")
+        with patch.object(lc, "MAC_PASTE", script):
+            self.assertEqual(base64.b64decode(lc.clipboard_image()), PNG)
 
     def test_invalid_file(self):
         (self.root / "bad.png").write_text("hello")

@@ -136,9 +136,9 @@ Replies are rendered as Markdown while they stream: headings and **bold** in bol
 
 Attach files or paste clipboard images with a vision model on Ollama or an OpenAI-compatible server on Linux, Windows or macOS.
 
-Press **Ctrl+V** (Control+V on Mac) in the full-screen editor. Check for `Attached images: 1`, type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own.
+Copy a screenshot or one local PNG, JPEG or WebP file from Windows Explorer, macOS Finder or a Linux file manager. Press **Ctrl+V** (Control+V on Mac) in the full-screen editor. When you see `Attached images: 1`, you can copy and paste another file or type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own.
 
-- **Linux** supports screenshots and individual image files copied from a file manager. On Ubuntu, use `sudo apt install wl-clipboard` for Wayland or `sudo apt install xclip` for X11. GNOME's `gjs` with GTK 3 can also read image pixels.
+- **Linux** uses `wl-paste` or `xclip` for copied files. On Ubuntu, use `sudo apt install wl-clipboard` for Wayland or `sudo apt install xclip` for X11. GNOME's `gjs` with GTK 3 can also read image pixels.
 - **Windows** uses Windows PowerShell in STA mode.
 - **macOS** reads the system pasteboard through `osascript`.
 
@@ -177,7 +177,7 @@ Enter `!<command>` to run a shell command in the project directory. The command,
 | --- | --- |
 | Mouse wheel, PgUp/PgDn, Shift+↑/↓ | Scroll back through the conversation |
 | ↑/↓ | Step through past entries (saved across sessions in `~/.config/localcode/history.jsonl`) |
-| Ctrl-V | Attach an image from the clipboard in full-screen mode |
+| Ctrl-V | Attach a screenshot or one copied image file in full-screen mode |
 | Ctrl-R | Search prompt history and return a selection to the editor without sending it |
 | Shift+Enter | Insert a newline; Enter sends. Long lines wrap below automatically; the composer grows to five rows, then scrolls vertically |
 | ↑/↓ in a multiline draft | Move between lines; Ctrl-A / Ctrl-E moves to the start/end of the current line |
