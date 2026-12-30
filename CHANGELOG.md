@@ -2,7 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
-## Unreleased
+## v1.7.0 — 2026-12-29
+
+- Attach PNG, JPEG or WebP files to Ollama prompts with `/image <path>` or repeatable `--image` on Linux, macOS and Windows. On Linux, Ctrl+V in the full-screen editor or `/image` alone attaches a clipboard image.
+- When Ollama doesn't report vision support, localcode holds the prompt and attachments. Switch with `/model` and use `/retry`, or discard attachments with `/image clear`. Switching models removes previously sent images from context.
 
 - Compaction is now done by the model: when the next request would pass 85% of the context window, the model summarizes the conversation so far and the summary replaces it, keeping the current request and its two most recent tool steps word for word. It happens once each time the window fills, not on every step, so Ollama's prompt cache stays valid. Sizes come from Ollama's token counts instead of a fixed 3 bytes per token, which compacted at about a third of the window. The old mechanical compaction (recaps and shortened tool results) is gone.
 - No step limit: a task no longer stops after 40 steps. Repeated tool calls are still caught, and Ctrl-C stops a task.

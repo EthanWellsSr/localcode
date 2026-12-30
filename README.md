@@ -51,6 +51,7 @@ localcode                        # interactive, works in the current directory
 localcode -C ~/code/myproject
 localcode "fix the failing tests"   # one-shot
 localcode -m qwen3-coder:30b        # pick a model
+localcode --image screenshot.png "Explain this error"
 localcode --plain                 # inline prompts and native terminal scrollback
 localcode --version
 ```
@@ -131,6 +132,16 @@ Start with a task, or explore before making changes.
 
 Replies are rendered as Markdown while they stream: headings and **bold** in bold, `code` in color, bullets as •, code blocks with a side bar, and tables drawn as aligned boxes that fit the terminal width. When output is piped instead of shown in a terminal, the raw Markdown is passed through.
 
+## Images
+
+File attachments work with Ollama vision models on Linux, Windows and macOS. Clipboard image paste is Linux-only.
+
+On Linux, press **Ctrl+V** in the full-screen editor to attach a copied image, then type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own to read the clipboard. Linux clipboard support uses `wl-paste`, `xclip`, or GNOME's `gjs` with GTK 3.
+
+Enter `/image screenshot.png` to attach a file. Repeat to attach more, or use `/image clear` to remove pending images. PNG, JPEG and WebP paths are relative to the project directory (`-C`). For a single task, run `localcode --image before.png --image after.png "What changed?"`.
+
+If Ollama doesn't report vision support, localcode keeps the prompt and images without sending them. Switch with `/model`, then enter `/retry`. Switching models drops previously sent images from context. The OpenAI-compatible backend doesn't support attachments.
+
 ## Commands and keys
 
 Type `/` and a menu of commands appears under the input: ↑/↓ to choose, Tab to complete, Enter to run, Esc to close. Search by name or description: `/clipboard` finds `/copy`. The menu scrolls as you move through its results. After `/model ` it searches your installed models.
@@ -142,6 +153,8 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/model` | Open the model picker, then the thinking level when the model has one, then the context window; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
+| `/image <path>` | Attach an image for the next prompt. Use `/image clear` to remove pending images or `/image` alone to paste on Linux |
+| `/retry` | Resend a rejected image prompt after switching models |
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS, the system clipboard on Windows) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
 | `/clear` | Start a fresh conversation (re-reads `AGENTS.md`) |
@@ -160,6 +173,7 @@ Enter `!<command>` to run a shell command in the project directory. The command,
 | --- | --- |
 | Mouse wheel, PgUp/PgDn, Shift+↑/↓ | Scroll back through the conversation |
 | ↑/↓ | Step through past entries (saved across sessions in `~/.config/localcode/history.jsonl`) |
+| Ctrl-V | Attach an image from the Linux clipboard in full-screen mode |
 | Ctrl-R | Search prompt history and return a selection to the editor without sending it |
 | Shift+Enter | Insert a newline; Enter sends. Long lines wrap below automatically; the composer grows to five rows, then scrolls vertically |
 | ↑/↓ in a multiline draft | Move between lines; Ctrl-A / Ctrl-E moves to the start/end of the current line |
@@ -168,7 +182,7 @@ Enter `!<command>` to run a shell command in the project directory. The command,
 | Ctrl-D | Quit on an empty line; otherwise delete the next character |
 | Ctrl-A / Ctrl-E, Ctrl-U / Ctrl-K, Ctrl-W | Start/end of line, delete to start/end, delete word |
 
-The model you pick is remembered for next time (in `~/.config/localcode/state.json`); switching keeps the conversation.
+The model you pick is remembered for next time (in `~/.config/localcode/state.json`); switching keeps the conversation text and drops previously sent images.
 
 ## Keep useful work
 
@@ -207,7 +221,7 @@ localcode can also use a server that speaks the OpenAI-style chat API, such as [
 LOCALCODE_API=openai LOCALCODE_BASE_URL=http://localhost:8080/v1 localcode
 ```
 
-Everything works the same, with these differences. The server sets the context size and GPU use when it starts, so `/model` doesn't ask for a context size: localcode uses the size the server reports, else `LOCALCODE_NUM_CTX`, else 32k. Set `LOCALCODE_NUM_CTX` to the size the server runs at, so compaction happens before the server's limit. `/model` lists the models the server offers, without sizes, and offers no thinking levels. Downloading models is left to the server.
+Image attachments require Ollama. The server sets the context size and GPU use when it starts, so `/model` doesn't ask for a context size: localcode uses the size the server reports, else `LOCALCODE_NUM_CTX`, else 32k. Set `LOCALCODE_NUM_CTX` to the size the server runs at, so compaction happens before the server's limit. `/model` lists the models the server offers, without sizes, and offers no thinking levels. Downloading models is left to the server.
 
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 

@@ -12,6 +12,7 @@ back to parsing JSON tool calls out of plain text for models that do that.
 
 import argparse
 import atexit
+import base64
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from itertools import islice
@@ -68,7 +69,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -620,6 +621,10 @@ class ContextTooLarge(Exception):
 
 
 def message_size(message):
+    # Base64 is transport data. Use a rough visual token allowance until Ollama reports usage.
+    if "images" in message:
+        text = {k: v for k, v in message.items() if k != "images"}
+        return message_size(text) + 4096 * len(message["images"])
     return len(json.dumps(message, ensure_ascii=False).encode()) + 16
 
 
@@ -1047,8 +1052,10 @@ class Agent:
         if printer.needs_newline:
             print()
 
-    def run(self, user_input, request=None):
+    def run(self, user_input, request=None, images=None):
         """Handle one user request. request, when given, replaces user_input as the user's own words for approvals."""
+        if images:
+            require_vision(self.model)
         # Reasoning models need their own reasoning between tool calls of a task (without it gpt-oss starts
         # thinking out loud in its replies), but not from tasks that are finished.
         for message in self.messages:
@@ -1060,6 +1067,9 @@ class Agent:
             self.messages.append({"role": "system", "content": PLAN_NOTE if self.tools.plan else PLAN_OFF_NOTE})
         self.planned = self.tools.plan
         self.messages.append({"role": "user", "content": user_input})
+        if images:
+            self.messages[-1]["images"] = images.copy()
+            images.clear()  # consume the pending attachments only after acceptance
         self.request_starts.append(self.messages[-1])
         self.tools.request = user_input if request is None else request
         trace("request", model=self.model, think=self.think, text=user_input)
@@ -1274,7 +1284,71 @@ class Agent:
 
 # ---------------------------------------------------------------- REPL
 
+class VisionError(RuntimeError):
+    pass
+
+
+def require_vision(model):
+    if OPENAI:
+        raise VisionError("Image attachments require the Ollama backend.")
+    try:
+        caps = ollama("/api/show", {"model": model}).get("capabilities")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise VisionError(f"Couldn't verify image support for {model}: {error}") from error
+    if not isinstance(caps, list) or "vision" not in caps:
+        raise VisionError(f"{model} doesn't advertise vision support. Choose a vision model with /model.")
+
+
+def encode_image(data):
+    if not (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or
+            (data.startswith(b"RIFF") and data[8:12] == b"WEBP")):
+        raise ValueError("Expected a PNG, JPEG or WebP image.")
+    return base64.b64encode(data).decode("ascii")
+
+
+def file_image(root, name):
+    path = root / Path(name).expanduser()
+    if not path.is_file():
+        raise ValueError(f"Image file not found: {path}")
+    return encode_image(path.read_bytes())
+
+
+# GTK can read the desktop clipboard on GNOME installations without wl-paste or xclip.
+GTK_PASTE = """
+imports.gi.versions.Gtk = "3.0";
+const {Gtk, GLib} = imports.gi;
+Gtk.init(null);
+const image = Gtk.Clipboard.get("CLIPBOARD").wait_for_image();
+if (image) print(GLib.base64_encode(image.save_to_bufferv("png", [], [])[1]));
+"""
+
+
+def clipboard_image():
+    if not sys.platform.startswith("linux"):
+        raise ValueError("Image paste requires Linux. Use /image <path> to attach a file.")
+    commands = [["wl-paste", "--no-newline", "--type", "image/png"],
+                ["xclip", "-selection", "clipboard", "-out", "-target", "image/png"],
+                ["gjs", "-c", GTK_PASTE]]
+    available = False
+    for command in commands:
+        if not shutil.which(command[0]):
+            continue
+        available = True
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 and result.stdout:
+            data = base64.b64decode(result.stdout) if command[0] == "gjs" else result.stdout
+            return encode_image(data)
+    if not available:
+        raise ValueError("Install wl-clipboard or xclip, or use /image <path>.")
+    raise ValueError("Couldn't read a clipboard image. Copy an image or use /image <path>.")
+
+
 COMMANDS = {
+    "/image": "attach a file with /image <path>, paste with /image, or remove with /image clear",
+    "/retry": "resubmit the last rejected image prompt",
     "/model": "pick a model, or /model <name> to switch straight to one",
     "/status": "show model, workspace, context, and approvals",
     "/history": "search past prompts and put one back in the editor",
@@ -1296,6 +1370,7 @@ Keys:
   /          suggest commands (↑/↓ to choose, Tab to complete, Enter to run, Esc to close)
   ↑/↓        step through past entries
   PgUp/PgDn  scroll the conversation (mouse wheel also works)
+  Ctrl-V     attach a clipboard image (Linux full-screen mode)
   Ctrl-R     search prompt history without sending it
   Shift-Enter insert a new line (Enter sends)
   Ctrl-D     quit on an empty line
@@ -2026,6 +2101,8 @@ class Screen:
         self.history = []
         self.models = None    # installed model names, fetched when the /model menu first needs them
         self.resize_handler = None
+        self.images = []
+        self.image_error = ""
         self.prefill = ""
         self.choosing = False
         self.input_rows = 1
@@ -2243,10 +2320,10 @@ class Screen:
                         self.rec.cur = self.rec.cur[:-1]
                         self._w("\b \b")
 
-    def run_agent(self, text, request=None):
+    def run_agent(self, text, request=None, images=None):
         """Keep wheel/page input out of terminal echo while the model and tools run."""
         if not self.active:
-            return self.agent.run(text, request)
+            return self.agent.run(text, request, images=images)
         self.busy_fd = sys.stdin.fileno()
         # Keys without echo, but Ctrl-C still interrupts the model on the main thread.
         busy_keys = raw_keys(self.busy_fd, interrupt=True)
@@ -2275,7 +2352,7 @@ class Screen:
         self._w("\033[?25l")  # nothing to type while the model works; the cursor would sit in the output
         try:
             thread.start()
-            return self.agent.run(text, request)
+            return self.agent.run(text, request, images=images)
         finally:
             done.set()
             if thread.ident is not None:
@@ -2317,6 +2394,10 @@ class Screen:
                                                         " and shares the output with the model · delete the ! to leave")
         if self.offset:
             return "  " + cyan(f"↑ scrolled back {self.offset} lines") + dim(" · scroll down or PgDn to return")
+        if self.image_error:
+            return "  " + red(self.image_error)
+        if self.images:
+            return "  " + cyan(f"Attached images: {len(self.images)}") + dim(" · /image clear to remove")
         if self.agent.tools.plan:
             return "  " + yellow("⏸ plan mode: read and search only") + dim(" (/plan to let it make changes)")
         if self.agent.tools.auto_approve:
@@ -2581,6 +2662,13 @@ class Screen:
     def _handle_key(self, key, items):
         """Apply one key to the buffer. Returns the finished text, an exception to raise, or None."""
         buf, pos, before = self.buf, self.pos, self.text()
+        if key == "\x16":  # Ctrl-V
+            try:
+                self.images.append(clipboard_image())
+                self.image_error = ""
+            except ValueError as error:
+                self.image_error = str(error)
+            return None
         if isinstance(key, tuple):  # pasted text goes in as-is, newlines included
             text = key[1].replace("\r\n", "\n").replace("\r", "\n")
             buf[pos:pos] = list(text)
@@ -2856,6 +2944,8 @@ def start_ollama():
 def main():
     ap = argparse.ArgumentParser(prog="localcode", description="Coding agent for local Ollama models")
     ap.add_argument("prompt", nargs="*", help="run one task and exit")
+    ap.add_argument("--image", action="append", default=[], metavar="PATH",
+                    help="attach an image to the first prompt (repeatable, relative to -C)")
     ap.add_argument("-m", "--model", help="model to use (default: the last one picked)")
     ap.add_argument("-C", "--cwd", default=".", help="project directory")
     ap.add_argument("--auto", dest="auto", action="store_true", default=True,
@@ -2886,6 +2976,10 @@ def main():
     root = Path(args.cwd).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"project directory does not exist or is not a directory: {root}")
+    try:
+        images = [file_image(root, name) for name in args.image]
+    except (ValueError, OSError) as error:
+        ap.error(str(error))
     try:
         checks = [shlex.split(command) for command in args.check]
     except ValueError as error:
@@ -2947,7 +3041,9 @@ def main():
 
     if args.prompt:
         try:
-            if agent.run(" ".join(args.prompt)) is False:
+            prompt_text = " ".join(args.prompt)
+            result = agent.run(prompt_text, images=images)
+            if result is False:
                 sys.exit(1)
         except (urllib.error.URLError, RuntimeError) as error:
             trace("end", status="model_error", error=str(error)[:300])
@@ -2955,6 +3051,8 @@ def main():
         return
 
     screen = Screen(agent, plain=args.plain)
+    screen.images = images
+    rejected = None
     try:
         screen.start()
         agent.show_stats = not screen.active  # the status line shows them instead
@@ -2966,11 +3064,17 @@ def main():
         print("\n".join(welcome_lines(agent)))
         while True:
             try:
+                if images and not screen.active:
+                    print(dim(f"Attached images: {len(images)} · /image clear to remove"))
                 text = read_input(screen)
+                screen.image_error = ""
             except (EOFError, KeyboardInterrupt):
                 print()
                 return
-            text = run_bang_command(text, tools.root)
+            if text == "/retry" and rejected:
+                text = rejected
+            else:
+                text = run_bang_command(text, tools.root)
             if not text:
                 continue
             if screen.active:
@@ -2980,6 +3084,16 @@ def main():
                     cmd, _, rest = text.partition(" ")
                     if cmd in ("/exit", "/quit"):
                         return
+                    elif cmd == "/image":
+                        name = rest.strip()
+                        if name == "clear":
+                            images.clear()
+                            rejected = None
+                            print(dim("Attachments cleared."))
+                        else:
+                            images.append(file_image(root, name) if name else clipboard_image())
+                    elif cmd == "/retry":
+                        print(dim("No rejected image prompt to retry."))
                     elif cmd == "/help":
                         print(HELP)
                     elif cmd == "/status":
@@ -3001,6 +3115,8 @@ def main():
                             if choice is not None:
                                 print(bold("Selected prompt (copy to edit):") + "\n" + entries[choice])
                     elif cmd == "/clear":
+                        images.clear()
+                        rejected = None
                         agent.reset()
                         if screen.active:
                             screen.clear_conversation()
@@ -3025,6 +3141,10 @@ def main():
                                 else " It has no thinking levels to choose in " + SERVER_NAME + "."))
                             continue
                         if name != agent.model:
+                            if any("images" in m for m in agent.messages):
+                                for message in agent.messages:
+                                    message.pop("images", None)
+                                print(dim("Removed previous images from model context."))
                             agent.model = name
                             agent.think = saved_thinking(name, options)
                             save_state(model=name)
@@ -3093,7 +3213,14 @@ def main():
                 print(red(f"Command failed: {e}") + dim(" Try again, or /exit to quit."))
                 continue
             try:
-                screen.run_agent(text)
+                rejected = None
+                if images:
+                    screen.run_agent(text, images=images)
+                else:
+                    screen.run_agent(text)
+            except VisionError as error:
+                rejected = text
+                print(red(str(error)) + dim(" Prompt and images kept. Use /retry to resend."))
             except KeyboardInterrupt:
                 print(yellow("\nInterrupted."))
             except (urllib.error.URLError, RuntimeError) as e:
