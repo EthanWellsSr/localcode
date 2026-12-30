@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.12.0 — 2026-12-30
+
+- Confirm before enabling ⚠ YOLO MODE interactively. The status line warns when tool approvals are bypassed. One-shot and piped `--yolo` runs warn on stderr without waiting for input.
+
 ## v1.11.1 — 2026-12-29
 
 - Ctrl+V in the full-screen editor now pastes editable text on Linux, Windows and macOS, including multiline code. Screenshots and copied image files still attach as images.

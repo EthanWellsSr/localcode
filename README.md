@@ -97,7 +97,15 @@ Writes, edits, shell commands, web searches and fetches show a diff, command, qu
 
 Auto mode is on by default. It approves actions that are clearly safe and still asks about the rest. It approves writes and edits inside the project (but not in `.git`), web searches and fetches, and commands that only read (`ls`, `cat`, `grep`, `find`, …), git queries (`status`, `diff`, `log`, `show`, …), `git add`, `git commit` with a message, and test or build runs (`pytest`, `npm test`, `cargo test`, `go test`, `make test`, …), chained with `&&`, `||`, `;` or `|`. A plain `git push` (optionally `-u origin <branch>`) is approved only when your own latest message asks to push, such as "commit and push"; the model deciding to push by itself still asks. It still asks about anything that names a path outside the project, uses redirects, `$` variables or command substitution, force-pushes, deletes branches or tags, amends commits, deletes files, installs, or runs other scripts. Reading, listing or searching files outside the project asks in every mode except `/yolo`, since a web fetch could otherwise send what was read elsewhere. Use `--no-auto` or `/auto` to turn auto mode off. Test runs execute your project's code, so use localcode only in projects you trust.
 
-`--yolo` (or `/yolo`) approves everything, including risky commands.
+### ⚠ YOLO MODE
+
+YOLO mode bypasses all tool approval prompts. The model can delete files, read outside the project, run destructive commands, push changes and send sensitive data over the network. Some actions cannot be undone. Plan mode still limits which tools can run.
+
+In an interactive session, type `/yolo` or start with `localcode --yolo`. The warning defaults to **Cancel**. Press Enter on that selection or Esc to keep your current approval settings. Select **Enable YOLO mode** and press Enter to proceed. The red **⚠ YOLO MODE** indicator stays visible while approvals are bypassed. Type `/yolo` again to switch immediately to ask mode, or `/auto` to switch to normal auto mode.
+
+For one-shot commands and piped input, `--yolo` prints a warning to standard error and proceeds without confirmation. Only use it when you trust the project and accept those risks.
+
+### Repair and handoff
 
 `/repair <command>` (for example `/repair pytest`) runs the command, and while it fails, gives the output to the model to find and fix the cause; then it runs the command again. It stops when the command passes, after 5 fix attempts, or when an attempt changes no files. You typed the command, so it runs like a `!` command without asking; the model's edits and commands go through the usual approvals. The command's output doesn't count as your words, so text like "push" in it doesn't let auto mode push. Ctrl-C stops the loop. It isn't available in plan mode.
 
@@ -141,7 +149,7 @@ Start with a task, or explore before making changes.
 ────────────────────────────────────────────────────────────────────────────────
 ❯ Ask about this project…  / commands
 ────────────────────────────────────────────────────────────────────────────────
-  gemma4:26b-a4b-it-qat · ask to edit · ▱▱▱▱▱▱▱▱ 0% context
+  gemma4:26b-a4b-it-qat · ask before changes · ▱▱▱▱▱▱▱▱ 0% context
   / commands · Ctrl-R history · Shift-Enter newline
 ```
 
@@ -184,7 +192,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/repair <command>` | Run a command; while it fails, the model fixes the project and localcode runs it again (up to 5 attempts) |
 | `/plan` | Toggle plan mode: the model can only read and search, and replies with a plan |
 | `/auto` | Toggle auto mode: approve safe edits, commands and fetches, ask about the rest |
-| `/yolo` | Toggle auto-approve for everything, including risky commands |
+| `/yolo` | ⚠ YOLO MODE bypasses all tool approvals. Confirm to enable, repeat to disable |
 | `/help` | Show commands and keys |
 | `/exit` | Quit |
 

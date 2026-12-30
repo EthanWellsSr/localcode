@@ -30,10 +30,10 @@
 <text x="25" y="674" fill="#8290a6">────────────────────────────────────────────────────────────────────────────────────────────────────</text>
 <text x="25" y="699" fill="#cbd5e1">  gpt-oss:20b</text>
 <text x="155" y="699" fill="#8290a6"> ·</text>
-<text x="185" y="699" fill="#86d3ad">ask to edit</text>
-<text x="295" y="699" fill="#8290a6"> ·</text>
-<text x="325" y="699" fill="#86d3ad">▰▱▱▱▱▱▱▱ 16% context</text>
-<text x="525" y="699" fill="#8290a6"> ·</text>
-<text x="555" y="699" fill="#cbd5e1">18.4 tok/s</text>
+<text x="185" y="699" fill="#86d3ad">ask before changes</text>
+<text x="365" y="699" fill="#8290a6"> ·</text>
+<text x="395" y="699" fill="#86d3ad">▰▱▱▱▱▱▱▱ 16% context</text>
+<text x="595" y="699" fill="#8290a6"> ·</text>
+<text x="625" y="699" fill="#cbd5e1">18.4 tok/s</text>
 <text x="25" y="724" fill="#8290a6">  / commands · Ctrl-R history · Ctrl-O newline · PgUp scroll</text>
 </g></svg>

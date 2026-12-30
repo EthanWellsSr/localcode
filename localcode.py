@@ -69,7 +69,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -1504,7 +1504,7 @@ COMMANDS = {
     "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
     "/auto": "toggle auto mode: approve safe edits, commands and fetches, ask about the rest",
-    "/yolo": "toggle auto-approve for everything, including risky commands",
+    "/yolo": "⚠ YOLO MODE bypasses all approval prompts. Confirm to enable, repeat to disable",
     "/help": "show commands and keys",
     "/exit": "quit localcode",
 }
@@ -2020,6 +2020,43 @@ def welcome_lines(agent):
         if (agent.tools.root / HANDOFF_FILE).is_file() else [])
 
 
+def yolo_label():
+    return c("1;31", "⚠ YOLO MODE")
+
+
+def yolo_warning():
+    return "\n".join([
+        yolo_label(),
+        bold("All approval prompts will be bypassed."),
+        "  • Delete or overwrite files",
+        "  • Access files outside the project",
+        "  • Run destructive commands",
+        "  • Push changes to remote repositories",
+        "  • Send sensitive information over the network",
+        red("Some actions cannot be undone."),
+    ])
+
+
+def toggle_yolo(tools, screen):
+    if tools.auto_approve:
+        tools.auto_approve = False
+        print(green("YOLO mode off. Approval prompts restored."))
+        return
+    rows = ["Cancel", "Enable YOLO mode"]
+    try:
+        if screen.active:
+            choice = screen.choose(rows, title=yolo_warning(), confirm=True)
+        else:
+            choice = pick(rows, title=yolo_warning(), confirm=True)
+    except (KeyboardInterrupt, EOFError):
+        choice = None
+    if choice != 1:
+        print(dim("Cancelled. Approval settings unchanged."))
+        return
+    tools.auto_approve, tools.auto = True, False
+    print(yolo_label() + red(" · All approvals bypassed · /yolo to disable"))
+
+
 def show_status(agent):
     """Local session details; never sends a request to the model."""
     pct = round(100 * agent.ctx_used / NUM_CTX) if NUM_CTX else 0
@@ -2032,7 +2069,7 @@ def show_status(agent):
         ("Workspace", str(agent.tools.root)),
         ("Instructions", str(agent.instructions) if agent.instructions else "No project instructions"),
         ("Context", f"{fmt_tokens(agent.ctx_used)} / {fmt_tokens(NUM_CTX)} ({pct}%)"),
-        ("Approvals", {"yolo": "Auto-approve everything (/yolo)",
+        ("Approvals", {"yolo": yolo_label() + " · All approvals bypassed (/yolo to disable)",
                        "auto": "Auto: safe actions approved, risky ones asked (/auto)",
                        "ask": "Ask before writes, commands, web searches and fetches"}[agent.tools.approvals()]),
         ("Plan mode", "On: read and search only (/plan)" if agent.tools.plan else "Off"),
@@ -2514,12 +2551,14 @@ class Screen:
         used = a.ctx_used
         pct = round(100 * used / NUM_CTX) if NUM_CTX else 0
         color = green if pct < 50 else yellow if pct < 80 else red
-        approvals = {"yolo": yellow("auto-approve"), "auto": cyan("auto mode"),
-                     "ask": green("ask to edit")}[a.tools.approvals()]
+        approvals = {"yolo": yolo_label(), "auto": cyan("auto mode"),
+                     "ask": green("ask before changes")}[a.tools.approvals()]
         model = abbreviate(a.model, max(4, self.w // 3))
         if a.think:
             model += " " + dim(f"think {a.think}")
-        parts = [model] + ([yellow("plan mode")] if a.tools.plan else []) + [approvals, color(f"ctx {pct}%")]
+        parts = [model] + ([yellow("plan mode")] if a.tools.plan else [])
+        parts.insert(0 if a.tools.auto_approve else len(parts), approvals)
+        parts.append(color(f"ctx {pct}%"))
         if self.w >= 80:
             filled = min(8, max(0, round(pct * 8 / 100)))
             parts[-1] = color("▰" * filled + "▱" * (8 - filled) + f" {pct}% context")
@@ -2546,7 +2585,7 @@ class Screen:
         if self.agent.tools.plan:
             return "  " + yellow("⏸ plan mode: read and search only") + dim(" (/plan to let it make changes)")
         if self.agent.tools.auto_approve:
-            return "  " + yellow("⏵⏵ auto-approve on") + dim(" (/yolo to turn off)")
+            return "  " + red("⚠ All approvals bypassed · /yolo to disable")
         if self.agent.tools.auto:
             return "  " + cyan("⏵ auto mode: safe actions approved") + dim(" (/auto to turn off)")
         return dim("  / commands · Ctrl-R history · Shift-Enter newline")
@@ -2590,12 +2629,12 @@ class Screen:
                           key=lambda item: not item[0].startswith(t))
         return []
 
-    def choose(self, rows, start=0, title=""):
+    def choose(self, rows, start=0, title="", *, confirm=False):
         self.choosing = True
         if self.reading:
             self._w("\033[<u")  # picker uses legacy key sequences
         try:
-            return pick(rows, start, title, nested=True)
+            return pick(rows, start, title, nested=True, confirm=confirm)
         finally:
             if self.reading:
                 self._w("\033[>1u")
@@ -2642,15 +2681,18 @@ class Screen:
         if self.too_small():
             return items
         self.sel = min(self.sel, max(0, len(items) - 1))
-        self.grow(max(0, len(items) - 2))
+        keep_status = self.agent.tools.auto_approve and bool(items)
+        self.grow(max(0, len(items) - 2 + keep_status))
         if items:
             width = max(len(label) for _, label, _ in items) + 3
-            count = 2 + self.extra
+            count = 2 + self.extra - keep_status
             first = max(0, min(self.sel - count + 1, len(items) - count))
             below = [(cyan("  ❯ " + label.ljust(width)) if i == self.sel else "    " + label.ljust(width)) + dim(desc)
                      for i, (_, label, desc) in enumerate(items) if first <= i < first + count]
         else:
             below = None
+        if keep_status:
+            below.insert(0, self.status_text())
         self.draw_frame(save=False, below=below)
         rows, cursor_line = self.composer_rows()
         shell = self.text().startswith("!")
@@ -3105,7 +3147,7 @@ def main():
     ap.add_argument("--no-auto", dest="auto", action="store_false",
                     help="ask before every write, command, web search, and web fetch")
     ap.set_defaults(auto=True)
-    ap.add_argument("--yolo", action="store_true", help="auto-approve everything, including risky shell commands")
+    ap.add_argument("--yolo", action="store_true", help="⚠ YOLO MODE disables approval prompts, including for destructive commands")
     ap.add_argument("--plain", action="store_true", help="use inline prompts instead of the full-screen interface")
     ap.add_argument("--direct-tools", action="store_true",
                     help="use minimal reasoning and constrain the next reply after a source read")
@@ -3175,7 +3217,11 @@ def main():
             return
         save_state(model=model)
 
-    tools = Tools(root, auto_approve=args.yolo, auto=args.auto and not args.yolo)
+    # Explicit one-shot and piped invocations must not consume script input.
+    unattended_yolo = args.yolo and (bool(args.prompt) or not sys.stdin.isatty())
+    if unattended_yolo:
+        print(yolo_warning(), file=sys.stderr)
+    tools = Tools(root, auto_approve=unattended_yolo, auto=args.auto and not unattended_yolo)
     agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks, stop_on_pass=args.stop_on_pass)
     options, _ = thinking_options(model)
     if args.think and args.think != "default":
@@ -3214,8 +3260,12 @@ def main():
             setup_readline()  # plain-prompt fallback: readline's editing and history
             print(bold("localcode") + dim(f" v{VERSION}  {agent.model}  ·  {tools.root}  ·  /help for commands"))
         print("\n".join(welcome_lines(agent)))
+        if args.yolo and not unattended_yolo:
+            toggle_yolo(tools, screen)
         while True:
             try:
+                if tools.auto_approve and not screen.active:
+                    print(yolo_label() + red(" · All approvals bypassed · /yolo to disable"), file=sys.stderr)
                 if images and not screen.active:
                     print(dim(f"Attached images: {len(images)} · /image clear to remove"))
                 text = read_input(screen)
@@ -3325,8 +3375,7 @@ def main():
                             + dim(f" · context: {context_label(NUM_CTX)} tokens"
                                   + (" (LOCALCODE_NUM_CTX)" if NUM_CTX_OVERRIDE else "")))
                     elif cmd == "/yolo":
-                        tools.auto_approve, tools.auto = not tools.auto_approve, False
-                        print(dim(f"Auto-approve {'on' if tools.auto_approve else 'off'}."))
+                        toggle_yolo(tools, screen)
                     elif cmd == "/handoff":
                         try:
                             handoff(agent, rest.strip(), screen.run_agent)

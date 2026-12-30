@@ -425,11 +425,13 @@ def picker_matches(rows, query):
             if all(word in ANSI_RE.sub("", row).casefold() for word in words)]
 
 
-def pick(rows, start=0, title="", nested=False):
-    """Searchable, scrollable chooser. Returns the original row index, never a filtered index."""
+def pick(rows, start=0, title="", nested=False, *, confirm=False):
+    """Return the original row index. Confirmations require explicit navigation, never search."""
     if not rows:
         return None
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if confirm:
+            print(title)
         for i, row in enumerate(rows, 1):
             print(f"  {i}. {row}")
         try:
@@ -446,11 +448,21 @@ def pick(rows, start=0, title="", nested=False):
     query, selected, matches, pending = "", start if 0 <= start < len(rows) else 0, list(range(len(rows))), ""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
+    fits = True
+
     def draw():
+        nonlocal fits
         width, height = shutil.get_terminal_size()
         capacity = max(1, height - 6)
         first = max(0, min(selected - capacity // 2, len(matches) - capacity))
-        lines = [bold(title), cyan("Search ❯ ") + query, dim("─" * width)]
+        if confirm:
+            lines = [part for line in title.splitlines() for part in wrap_ansi(line, width - 1)] + [""]
+            fits = len(lines) + len(rows) < height and all(visible_len(row) + 3 < width for row in rows)
+            if not fits:
+                lines = [red("Resize to confirm. Esc cancels.")]
+                capacity = 0
+        else:
+            lines = [bold(title), cyan("Search ❯ ") + query, dim("─" * width)]
         for position in range(first, min(len(matches), first + capacity)):
             text = rows[matches[position]].replace("\n", " ↵ ")
             lines.append((cyan("❯ ") + bold(text)) if position == selected else "  " + text)
@@ -499,7 +511,9 @@ def pick(rows, start=0, title="", nested=False):
                     if ch in ("\x1b", "\x03", "\x04"):
                         return None
                     if ch in ("\r", "\n"):
-                        return matches[selected] if matches else None
+                        return matches[selected] if matches and fits else None
+                    if confirm:
+                        continue
                     if ch in ("\x7f", "\x08"):
                         query = query[:-1]
                     elif ch == "\x15":
