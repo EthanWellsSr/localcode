@@ -24,7 +24,7 @@ Then run `localcode` in a project folder. The installer needs only Python 3.9 or
 
 localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. Run `localcode --uninstall` to remove a default installation.
 
-For `/copy` and image paste on Linux, install `xclip` (X11) or `wl-clipboard` (Wayland). Ubuntu 22.04 and later work; Ubuntu 20.04's Python 3.8 is too old.
+For `/copy` and Ctrl+V on Linux, install `xclip` (X11) or `wl-clipboard` (Wayland). Ubuntu 22.04 and later work; Ubuntu 20.04's Python 3.8 is too old.
 
 ### Other ways to install
 
@@ -147,7 +147,9 @@ Start with a task, or explore before making changes.
 
 Replies are rendered as Markdown while they stream: headings and **bold** in bold, `code` in color, bullets as •, code blocks with a side bar, and tables drawn as aligned boxes that fit the terminal width. When output is piped instead of shown in a terminal, the raw Markdown is passed through.
 
-## Images
+## Clipboard and images
+
+In the full-screen editor, **Ctrl+V** inserts clipboard text at the cursor. Multiline text stays editable until you press Enter. Pasting text keeps any images already attached to your draft. Use `/image` when you only want to attach an image. If your terminal handles the shortcut itself or you use `--plain`, use the terminal’s paste command (often Ctrl+Shift+V on Linux or Command+V on macOS).
 
 Attach files or paste clipboard images with a vision model on Ollama or an OpenAI-compatible server on Linux, Windows or macOS.
 
@@ -192,7 +194,7 @@ Enter `!<command>` to run a shell command in the project directory. The command,
 | --- | --- |
 | Mouse wheel, PgUp/PgDn, Shift+↑/↓ | Scroll back through the conversation |
 | ↑/↓ | Step through past entries (saved across sessions in `~/.config/localcode/history.jsonl`) |
-| Ctrl-V | Attach a screenshot or one copied image file in full-screen mode |
+| Ctrl-V | Paste text at the cursor or attach an image in full-screen mode |
 | Ctrl-R | Search prompt history and return a selection to the editor without sending it |
 | Shift+Enter | Insert a newline; Enter sends. Long lines wrap below automatically; the composer grows to five rows, then scrolls vertically |
 | ↑/↓ in a multiline draft | Move between lines; Ctrl-A / Ctrl-E moves to the start/end of the current line |

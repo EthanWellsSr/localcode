@@ -133,6 +133,65 @@ $files = $data.GetFileDropList()""")
         with patch.object(lc, "MAC_PASTE", script):
             self.assertEqual(base64.b64decode(lc.clipboard_image()), PNG)
 
+    def test_ctrl_v_inserts_text_without_submitting(self):
+        text = "file:///tmp/a.png\r\n\tλ ☕\n"
+        tagged = b"text:" + base64.b64encode(text.encode()) + b"\n"
+        for platform, helper in (("linux", "wl-paste"), ("linux", "xclip"), ("linux", "gjs"),
+                                 ("win32", "powershell.exe"), ("darwin", "/usr/bin/osascript")):
+            def read(command, **kwargs):
+                if command[-1] in ("image/png", "text/uri-list"):
+                    return Mock(returncode=1)
+                data = text.encode() if command[-1] in ("text", "UTF8_STRING") else tagged
+                return Mock(returncode=0, stdout=data)
+
+            with self.subTest(helper=helper), patch("sys.platform", platform), \
+                    patch("shutil.which", side_effect=lambda name: name == helper), \
+                    patch("subprocess.run", side_effect=read):
+                screen = lc.Screen(self.agent)
+                screen.buf, screen.pos = list("ab"), 1
+                screen.images.append("previous")
+                screen.image_error = "old error"
+                self.assertIsNone(screen._handle_key("\x16", []))
+                expected = text.replace("\r\n", "\n")
+                self.assertEqual(screen.text(), "a" + expected + "b")
+                self.assertEqual(screen.pos, len(expected) + 1)
+                self.assertEqual(screen.images, ["previous"])
+                self.assertEqual(screen.image_error, "")
+                with self.assertRaisesRegex(ValueError, "contains text"):
+                    lc.clipboard_image()
+
+    def test_empty_clipboard_preserves_draft(self):
+        screen = lc.Screen(self.agent)
+        screen.buf, screen.pos = list("draft"), 2
+        with patch("shutil.which", return_value=True), patch("subprocess.run", return_value=Mock(returncode=1)):
+            self.assertIsNone(screen._handle_key("\x16", []))
+        self.assertIn("empty", screen.image_error)
+        self.assertEqual((screen.text(), screen.pos), ("draft", 2))
+
+    def test_clipboard_controls_are_not_executed(self):
+        screen = lc.Screen(self.agent)
+        screen.buf, screen.pos = [], 0
+        with patch.object(lc, "clipboard_content", return_value=("text", "a\x1b[2J\x03\r\nb")):
+            self.assertIsNone(screen._handle_key("\x16", []))
+        self.assertEqual(screen.text(), "a[2J\nb")
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows PowerShell")
+    def test_windows_text_helper(self):
+        script = lc.WINDOWS_PASTE.replace("[System.Windows.Forms.Clipboard]::GetFileDropList()", "@()")
+        script = script.replace("[System.Windows.Forms.Clipboard]::GetImage()", "$null")
+        script = script.replace("[System.Windows.Forms.Clipboard]::GetText()", '"hello`nworld"')
+        with patch.object(lc, "WINDOWS_PASTE", script):
+            self.assertEqual(lc.clipboard_content(), ("text", "hello\nworld"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppKit")
+    def test_mac_text_helper(self):
+        script = lc.MAC_PASTE.replace(
+            "const board = $.NSPasteboard.generalPasteboard",
+            """const board = $.NSPasteboard.pasteboardWithUniqueName
+    board.setStringForType($('hello\\nworld'), $.NSPasteboardTypeString)""")
+        with patch.object(lc, "MAC_PASTE", script):
+            self.assertEqual(lc.clipboard_content(), ("text", "hello\nworld"))
+
     def test_invalid_file(self):
         (self.root / "bad.png").write_text("hello")
         with self.assertRaises(ValueError):

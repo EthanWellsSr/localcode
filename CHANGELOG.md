@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.11.1 — 2026-12-29
+
+- Ctrl+V in the full-screen editor now pastes editable text on Linux, Windows and macOS, including multiline code. Screenshots and copied image files still attach as images.
+
 ## v1.11.0 — 2026-12-29
 
 - Find sources with `web_search` using local SearXNG or optional Brave and Ollama search APIs. Search results include URLs and are cached in memory for five minutes. `web_fetch` flags common access challenges and directs the model to other sources.

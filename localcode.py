@@ -69,7 +69,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -1347,12 +1347,17 @@ GTK_PASTE = """
 imports.gi.versions.Gtk = "3.0";
 const {Gtk, GLib} = imports.gi;
 Gtk.init(null);
-const image = Gtk.Clipboard.get("CLIPBOARD").wait_for_image();
+const clipboard = Gtk.Clipboard.get("CLIPBOARD");
+const image = clipboard.wait_for_image();
 if (image) print(GLib.base64_encode(image.save_to_bufferv("png", [], [])[1]));
+else {
+    const text = clipboard.wait_for_text();
+    if (text) print("text:" + GLib.base64_encode(new TextEncoder().encode(text)));
+}
 """
 
 
-# Prefer file-manager selections over preview pixels. Otherwise return a base64 PNG.
+# Prefer file-manager selections over preview pixels. Tag UTF-8 text separately from base64 PNG data.
 WINDOWS_PASTE = """
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -1374,6 +1379,11 @@ if ($null -ne $image) {
         $stream.Dispose()
         $image.Dispose()
     }
+} else {
+    $text = [System.Windows.Forms.Clipboard]::GetText()
+    if ($text) {
+        [Console]::Write("text:" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)))
+    }
 }
 """
 
@@ -1391,7 +1401,12 @@ function run() {
     let png = board.dataForType($.NSPasteboardTypePNG)
     if (!png.isNil()) return ObjC.unwrap(png.base64EncodedStringWithOptions(0))
     const tiff = board.dataForType($.NSPasteboardTypeTIFF)
-    if (tiff.isNil()) return ''
+    if (tiff.isNil()) {
+        const text = board.stringForType($.NSPasteboardTypeString)
+        if (text.isNil()) return ''
+        const bytes = text.dataUsingEncoding($.NSUTF8StringEncoding)
+        return 'text:' + ObjC.unwrap(bytes.base64EncodedStringWithOptions(0))
+    }
     const bitmap = $.NSBitmapImageRep.imageRepWithData(tiff)
     if (bitmap.isNil()) return ''
     png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
@@ -1420,7 +1435,8 @@ def copied_image_file(data):
         raise ValueError("Couldn't read the copied image file.") from error
 
 
-def clipboard_image():
+def clipboard_content():
+    """Return (kind, value) for the editor. Keep text distinct even if it looks like a file URL."""
     if sys.platform == "win32":
         commands = [["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", WINDOWS_PASTE]]
     elif sys.platform == "darwin":
@@ -1428,8 +1444,10 @@ def clipboard_image():
     elif sys.platform.startswith("linux"):
         commands = [["wl-paste", "--no-newline", "--type", "image/png"],
                     ["wl-paste", "--no-newline", "--type", "text/uri-list"],
+                    ["wl-paste", "--no-newline", "--type", "text"],
                     ["xclip", "-selection", "clipboard", "-out", "-target", "image/png"],
                     ["xclip", "-selection", "clipboard", "-out", "-target", "text/uri-list"],
+                    ["xclip", "-selection", "clipboard", "-out", "-target", "UTF8_STRING"],
                     ["gjs", "-c", GTK_PASTE]]
     else:
         raise ValueError("Image paste is unavailable here. Use /image <path>.")
@@ -1442,19 +1460,34 @@ def clipboard_image():
             result = subprocess.run(command, capture_output=True, timeout=4)
         except (OSError, subprocess.TimeoutExpired):
             continue
-        if result.returncode == 0 and result.stdout:
-            desktop_file = command[-1] in (WINDOWS_PASTE, MAC_PASTE) and result.stdout.startswith(b"file:")
-            if command[-1] == "text/uri-list" or desktop_file:
-                return copied_image_file(result.stdout)
-            if command[0] in ("wl-paste", "xclip"):
-                return encode_image(result.stdout)
-            try:
-                return encode_image(base64.b64decode(result.stdout.strip(), validate=True))
-            except ValueError:
+        if result.returncode or not result.stdout:
+            continue
+        data = result.stdout
+        if command[-1] in ("text", "UTF8_STRING"):
+            return "text", data.decode("utf-8")
+        if command[-1] == "text/uri-list" or (command[-1] in (WINDOWS_PASTE, MAC_PASTE) and data.startswith(b"file:")):
+            return "image", copied_image_file(data)
+        if command[-1] == "image/png":
+            return "image", encode_image(data)
+        try:
+            if data.startswith(b"text:"):
+                text = base64.b64decode(data[5:].strip(), validate=True).decode("utf-8")
+                if text:
+                    return "text", text
                 continue
+            return "image", encode_image(base64.b64decode(data.strip(), validate=True))
+        except ValueError:
+            continue
     if not available and sys.platform.startswith("linux"):
-        raise ValueError("Install wl-clipboard or xclip, or use /image <path>.")
-    raise ValueError("No readable clipboard image. Copy image pixels or use /image <path> for a file.")
+        raise ValueError("Install wl-clipboard or xclip, or use your terminal's paste shortcut.")
+    raise ValueError("Clipboard is empty or has no readable text or image. For files, use /image <path>.")
+
+
+def clipboard_image():
+    kind, value = clipboard_content()
+    if kind != "image":
+        raise ValueError("Clipboard contains text. Use Ctrl+V to paste text or /image <path> for a file.")
+    return value
 
 
 COMMANDS = {
@@ -1481,7 +1514,7 @@ Keys:
   /          suggest commands (↑/↓ to choose, Tab to complete, Enter to run, Esc to close)
   ↑/↓        step through past entries
   PgUp/PgDn  scroll the conversation (mouse wheel also works)
-  Ctrl-V     attach a screenshot or one copied image file (full-screen mode)
+  Ctrl-V     paste text or attach an image (full-screen mode)
   Ctrl-R     search prompt history without sending it
   Shift-Enter insert a new line (Enter sends)
   Ctrl-D     quit on an empty line
@@ -2776,13 +2809,20 @@ class Screen:
         buf, pos, before = self.buf, self.pos, self.text()
         if key == "\x16":  # Ctrl-V
             try:
-                self.images.append(clipboard_image())
-                self.image_error = ""
+                kind, value = clipboard_content()
             except ValueError as error:
                 self.image_error = str(error)
-            return None
+                return None
+            self.image_error = ""
+            if kind == "image":
+                self.images.append(value)
+                return None
+            key = ("paste", value)
         if isinstance(key, tuple):  # pasted text goes in as-is, newlines included
             text = key[1].replace("\r\n", "\n").replace("\r", "\n")
+            # Do not echo clipboard control sequences into the terminal.
+            text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+            self.image_error = ""
             buf[pos:pos] = list(text)
             self.pos += len(text)
         elif key == "\x12":  # Ctrl-R: select a past prompt, then keep editing
