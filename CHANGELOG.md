@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.13.0 — 2026-12-30
+
+- Connect local and remote MCP servers through optional MCPorter. Use `/mcp` to add or import disabled servers, review tools, sign in and manage permissions. Models discover schemas on demand.
+
 ## v1.12.0 — 2026-12-30
 
 - Confirm before enabling ⚠ YOLO MODE interactively. The status line warns when tool approvals are bypassed. One-shot and piped `--yolo` runs warn on stderr without waiting for input.

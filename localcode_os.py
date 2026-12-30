@@ -213,12 +213,16 @@ class ProcessTree:
             self.job = None
 
 
-def start_process(command, cwd, shell=False):
-    """Start a command with no stdin and combined stdout and stderr in a pipe, as its own process tree.
+def start_process(command, cwd, shell=False, *, pipe_input=False, separate_errors=False):
+    """Start a process tree. By default stdin is closed and stderr joins stdout in one pipe.
 
     Returns (Popen, ProcessTree). With shell=True, command is a string run by the shell from find_shell()."""
     args = shell_command(command) if shell else command
     common = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if pipe_input:
+        common["stdin"] = subprocess.PIPE
+    if separate_errors:
+        common["stderr"] = subprocess.PIPE
     if not WINDOWS:
         proc = subprocess.Popen(args, start_new_session=True, **common)
         return proc, ProcessTree(proc)

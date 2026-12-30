@@ -44,7 +44,9 @@ from localcode_ui import (
 )
 
 import tools
+from localcode_mcp import MCP, clean, valid_name
 from tools import (
+    DIRECT_TOOL_FORMAT, DIRECT_TOOL_NOTE, MCP_NAMES, direct_tool_format,
     CALL_MARKUP_RE, COMMAND_OUTPUT_BUDGET, IGNORED_DIRS, MAX_TOOL_OUTPUT, PLAN_NOTE, PLAN_OFF_NOTE,
     READ_ONLY_TOOLS, REPEAT_NOTE, REPEAT_STOP, SHELL_DESCRIPTION, SOURCE_SUFFIXES, TOOL_CALL_ERROR,
     TOOL_NAMES, TOOL_NAME_ALIASES, TOOL_PARSE_ERROR, TOOL_SCHEMAS, VERIFY_NUDGE, VERIFY_PROMPT, Tools,
@@ -69,7 +71,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -709,9 +711,9 @@ def recap_request(segment):
     return line
 
 
-def payload_bytes(messages):
+def payload_bytes(messages, schemas=TOOL_SCHEMAS):
     """The size of a chat request as localcode measures it, for converting to tokens: messages and tool schemas."""
-    return sum(message_size(with_context(m)) for m in messages) + len(json.dumps(TOOL_SCHEMAS))
+    return sum(message_size(with_context(m)) for m in messages) + len(json.dumps(schemas))
 
 
 def is_summary(message):
@@ -759,8 +761,8 @@ class Agent:
 
     def reset(self):
         self.last_thinking, self.planned = "", False
-        prompt, self.instructions = system_prompt(self.tools.root)
-        self.messages = [{"role": "system", "content": prompt}]
+        self.messages = []
+        self.reset_instructions()
         self.tools.forget()
         self.ctx_used, self.last_speed = 0, 0.0
         self.edited = False
@@ -771,11 +773,13 @@ class Agent:
     def reset_instructions(self):
         """Rebuild the system prompt (after AGENTS.md changed) without clearing the conversation."""
         prompt, self.instructions = system_prompt(self.tools.root)
-        self.messages[0] = {"role": "system", "content": prompt}
+        if self.tools.mcp and self.tools.mcp.enabled:
+            prompt += self.tools.mcp.prompt()
+        self.messages[:1] = [{"role": "system", "content": prompt}]
 
     def estimate_tokens(self, messages):
         """Tokens a request with these messages would take, from Ollama's count for the last one."""
-        return round(payload_bytes(messages) / (self.bytes_per_token or START_BYTES_PER_TOKEN))
+        return round(payload_bytes(messages, self.tools.schemas()) / (self.bytes_per_token or START_BYTES_PER_TOKEN))
 
     def compact(self, messages):
         """Have the model summarize the conversation when the next request would pass COMPACT_AT of the window.
@@ -861,9 +865,10 @@ class Agent:
         if retry_prompt:
             messages = messages + [{"role": "user", "content": retry_prompt}]
         messages = self.compact(messages)
-        sent_bytes = payload_bytes(messages)
+        schemas = self.tools.schemas()
+        sent_bytes = payload_bytes(messages, schemas)
         messages = [with_context(m) for m in messages]
-        payload = {"model": self.model, "messages": messages, "tools": TOOL_SCHEMAS,
+        payload = {"model": self.model, "messages": messages, "tools": schemas,
                    "stream": True, "options": {"num_ctx": NUM_CTX, "num_predict": MAX_OUTPUT}}
         if NUM_GPU is not None:
             payload["options"]["num_gpu"] = NUM_GPU
@@ -873,7 +878,7 @@ class Agent:
             payload["think"] = False
             payload["options"]["temperature"] = 0
         if constrain:
-            payload["format"] = DIRECT_TOOL_FORMAT
+            payload["format"] = DIRECT_TOOL_FORMAT if schemas is TOOL_SCHEMAS else direct_tool_format(schemas)
         tool_calls = []
         self.call_error = None
         buffered = []
@@ -969,7 +974,7 @@ class Agent:
                 if reply is not None and set(reply) == {"answer"} and isinstance(reply["answer"], str):
                     content = reply["answer"]
                 elif (reply is not None and set(reply) == {"name", "arguments"}
-                      and isinstance(reply["name"], str) and reply["name"] in TOOL_NAMES
+                      and isinstance(reply["name"], str) and reply["name"] in TOOL_NAMES + MCP_NAMES
                       and isinstance(reply["arguments"], dict)):
                     tool_calls = [{"function": reply}]
                 else:
@@ -1155,7 +1160,7 @@ class Agent:
                 self.messages.append({"role": "assistant", "content": content})
                 self.messages.append({"role": "user", "content": (
                     "Your last message was only JSON, with no tool name, so no tool ran. To use a tool, call it "
-                    f"by name ({', '.join(TOOL_NAMES)}). Otherwise, reply to me in plain text.")})
+                    f"by name ({', '.join(t['function']['name'] for t in self.tools.schemas())}). Otherwise, reply to me in plain text.")})
                 continue
             if not tool_calls and not acted and not announced and announces_action(content):
                 # Some models describe their first step ("I'll start by listing the files") and stop there.
@@ -1230,8 +1235,9 @@ class Agent:
                     try:
                         started = time.monotonic()
                         result = error or str(self.tools.call(name, args, model=model))
-                        trace("tool", name=name, args=args if isinstance(args, dict) else str(fn.get("arguments")),
-                              result=result, secs=round(time.monotonic() - started, 2))
+                        if name not in MCP_NAMES:
+                            trace("tool", name=name, args=args if isinstance(args, dict) else str(fn.get("arguments")),
+                                  result=result, secs=round(time.monotonic() - started, 2))
                     except KeyboardInterrupt:
                         # Answer this call and the rest, or the next request would carry unanswered tool calls.
                         for skipped in tool_calls[index:]:
@@ -1265,7 +1271,7 @@ class Agent:
                     warned = False
                     self.edited = True
                     edited_this_turn = True
-                if name == "bash":
+                if name in ("bash", "mcp_call"):
                     checked_failures = None  # A shell action can change the project after a check.
                 changed = changed or (
                     edited_this_turn
@@ -1491,6 +1497,7 @@ def clipboard_image():
 
 
 COMMANDS = {
+    "/mcp": "manage MCP servers, tools and permissions (/mcp help)",
     "/image": "attach a file with /image <path>, paste with /image, or remove with /image clear",
     "/retry": "resubmit the last rejected image prompt",
     "/model": "pick a model, or /model <name> to switch straight to one",
@@ -1504,7 +1511,7 @@ COMMANDS = {
     "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
     "/auto": "toggle auto mode: approve safe edits, commands and fetches, ask about the rest",
-    "/yolo": "⚠ YOLO MODE bypasses all approval prompts. Confirm to enable, repeat to disable",
+    "/yolo": "⚠ YOLO MODE bypasses standard approval prompts. Confirm to enable, repeat to disable",
     "/help": "show commands and keys",
     "/exit": "quit localcode",
 }
@@ -1521,6 +1528,178 @@ Keys:
   \\ + Enter  start a new line
   Ctrl-C     clear the line; on an empty line, quit"""
 STATE_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / "localcode" / "state.json"
+
+
+MCP_HELP = """MCP servers · user settings
+  /mcp list                          show saved servers
+  /mcp add NAME https://host/mcp     add a remote server (disabled)
+  /mcp add NAME -- PROGRAM ARG ...   add a local server (disabled)
+  /mcp import KIND [CONFIG_PATH]      choose a server from an editor config
+  /mcp enable NAME                   allow connections to a reviewed server
+  /mcp disable NAME                  stop future calls
+  /mcp tools NAME                    refresh available tools
+  /mcp permissions NAME              configure approvals for one tool
+  /mcp auth NAME                     open the server's sign-in flow
+  /mcp remove NAME                   forget a server
+Use environment references in the config for secrets. Never paste tokens into commands."""
+
+
+def manage_mcp(agent, text, choose, screen=None):
+    """Only an explicit user command can change server configuration or start OAuth."""
+    mcp = agent.tools.mcp
+    if mcp is None:
+        raise ValueError("Fix mcp.json and restart localcode.")
+    servers = mcp.servers
+
+    def select(rows, title):
+        index = choose(rows, title=title)
+        return rows[index] if index is not None else None
+
+    def label(name):
+        state = "enabled" if name in mcp.enabled else "disabled"
+        if name in mcp.cache:
+            state += f" · {len(mcp.cache[name][1])} tools"
+        return f"{name} · {state}"
+
+    action, _, rest = text.partition(" ")
+    rest = rest.strip()
+    if not action:
+        names = sorted(servers)
+        rows = [label(n) for n in names] + ["+ Add server", "Import configuration", "Help"]
+        index = choose(rows, title="MCP servers")
+        if index is None:
+            return
+        if index < len(names):
+            rest = names[index]
+            options = ["tools", "permissions", "auth", "disable"] if rest in mcp.enabled else ["enable"]
+            action = select(options + ["remove"], label(rest))
+        else:
+            action = ["add", "import", "help"][index - len(names)]
+        if not action:
+            return
+    if action == "help":
+        print(MCP_HELP + f"\nSettings: {mcp.path}")
+        return
+    if action == "list":
+        print("\n".join(label(n) for n in sorted(servers)) or "No servers yet. Use /mcp add or /mcp import.")
+        return
+    name, _, detail = rest.partition(" ")
+    detail = detail.strip()
+    if action == "add":
+        if not rest:
+            print("Enter NAME https://host/mcp or NAME -- PROGRAM ARG ... (blank cancels).")
+            print(dim("Do not paste secrets. Use environment references in the settings file."))
+            if screen and screen.active:
+                screen.prefill = "/mcp add "
+                return
+            rest = input("Server: ").strip()
+            drop_last_history()
+            if not rest:
+                return
+            name, _, detail = rest.partition(" ")
+            detail = detail.strip()
+        if detail.startswith("-- "):
+            command = shlex.split(detail[3:])
+            if not command:
+                raise ValueError("Give the executable and its arguments.")
+            config = {"command": command, "cwd": str(agent.tools.root)}
+        else:
+            url = urllib.parse.urlsplit(detail)
+            if not url.hostname or url.username or url.password or url.query or url.fragment or not (
+                    url.scheme == "https" or url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")):
+                raise ValueError("Give an HTTPS server URL without credentials, or use -- PROGRAM ARG ...")
+            config = {"baseUrl": detail}
+    elif action == "import":
+        if not name:
+            name = select(["opencode", "codex", "claude-code", "claude-desktop", "cursor", "vscode", "windsurf"],
+                          "Import from")
+            if not name:
+                return
+        entries = [item for item in mcp.import_entries(name, detail)
+                   if valid_name(item.get("name")) and isinstance(item.get("entry"), dict)]
+        if not entries:
+            print("No supported entries. Supply the config path after the editor name.")
+            return
+        index = choose([e["name"] for e in entries], title="Import one server · disabled until you enable it")
+        if index is None:
+            return
+        item = entries[index]
+        name, config = item["name"], item["entry"]
+        if item.get("source") and ("command" in config or "executable" in config):
+            config["cwd"] = str((Path(item["source"]).parent / Path(config.get("cwd") or ".").expanduser()).resolve())
+    elif action not in ("enable", "disable", "tools", "permissions", "auth", "remove"):
+        raise ValueError("Unknown MCP command. See /mcp help.")
+    elif not name:
+        name = select(sorted(servers), f"MCP · {action}")
+        if not name:
+            return
+    elif detail:
+        raise ValueError("Expected one server name. See /mcp help.")
+
+    if action in ("add", "import"):
+        if not valid_name(name) or name in servers:
+            raise ValueError("Use a new server name with letters, digits, underscores or hyphens.")
+        servers[name] = {"config": config, "enabled": False}
+    elif name not in servers:
+        raise ValueError("Unknown server. Use /mcp list.")
+    elif action == "auth":
+        print("Starting MCPorter authentication. Complete sign-in in your browser.")
+        mcp.auth(name)
+        print("Authentication finished. Check /mcp tools " + name)
+        return
+    elif action in ("tools", "permissions"):
+        catalog = mcp.catalog(name, refresh=True)
+        if not catalog:
+            print("No supported tools found.")
+            return
+        if action == "tools":
+            print("\n".join(
+                f"{tool} · {clean(info.get('description', ''))[:180]}" for tool, info in catalog.items()))
+            return
+        tool = select(sorted(catalog), f"{name} · choose a tool")
+        if not tool:
+            return
+        entry = servers[name]
+        rules = ["trusted", "readOnly", "alwaysAsk"]
+        labels = ["Trust in auto mode", "Allow in plan mode (read-only)", "Require approval even in YOLO mode"]
+        choices = [f"{label} · {'on' if tool in entry.get(key, []) else 'off'}" for key, label in zip(rules, labels)]
+        index = choose(["Cancel"] + choices, title=f"{name}.{tool} · toggle a permission")
+        if not index:
+            return
+        values = entry.setdefault(rules[index - 1], [])
+        if tool in values:
+            values.remove(tool)
+        else:
+            values.append(tool)
+    elif action == "remove":
+        if choose(["Cancel", "Remove"], title=f"Forget {name}?", confirm=True) != 1:
+            return
+        del servers[name]
+    elif action == "enable":
+        config = servers[name]["config"]
+        target = next((config[k] for k in ("command", "executable", "baseUrl", "base_url", "url", "serverUrl",
+                                           "server_url") if config.get(k)), None)
+        if isinstance(target, list):
+            target = target[0] if target else None
+        if not target:
+            raise ValueError(f"Review the server definition in {mcp.path}.")
+        if str(target).startswith(("http://", "https://")):
+            target = urllib.parse.urlsplit(target).hostname
+        warning = (f"Enable {name} · {clean(target)}?\nOnly enable trusted servers. Discovery may run local code "
+                   f"or contact a remote host.\nReview the full definition in {mcp.path} first.")
+        if choose(["Cancel", "Enable"], title=warning, confirm=True) != 1:
+            return
+        servers[name]["enabled"] = True
+    else:
+        servers[name]["enabled"] = False
+    try:
+        mcp.save()
+    except OSError:
+        agent.tools.mcp = MCP(mcp.path)
+        raise
+    agent.tools.always = {t for t in agent.tools.always if not t.startswith(f"mcp:{name}.")}
+    agent.reset_instructions()
+    print(f"Removed {name}." if action == "remove" else label(name))
 
 
 def load_state():
@@ -1789,7 +1968,7 @@ def read_input(screen=None):
     lines = []
     while True:
         line = input(prompt(bold("❯ " if not lines else "… ")))
-        drop_last_history(only_if_duplicate=True)  # like a shell, don't store the same line twice in a row
+        drop_last_history(only_if_duplicate=not line.lstrip().startswith("/mcp add "))
         if line.endswith("\\"):
             lines.append(line[:-1])
             continue
@@ -2027,7 +2206,7 @@ def yolo_label():
 def yolo_warning():
     return "\n".join([
         yolo_label(),
-        bold("All approval prompts will be bypassed."),
+        bold("Standard approval prompts will be bypassed."),
         "  • Delete or overwrite files",
         "  • Access files outside the project",
         "  • Run destructive commands",
@@ -2054,7 +2233,7 @@ def toggle_yolo(tools, screen):
         print(dim("Cancelled. Approval settings unchanged."))
         return
     tools.auto_approve, tools.auto = True, False
-    print(yolo_label() + red(" · All approvals bypassed · /yolo to disable"))
+    print(yolo_label() + red(" · Standard approvals bypassed · /yolo to disable"))
 
 
 def show_status(agent):
@@ -2064,12 +2243,13 @@ def show_status(agent):
     for label, value in [
         ("Version", VERSION), ("Model", agent.model), ("Thinking", thinking_label(agent) + " (/model to change)"),
         ("Model server" if OPENAI else "Ollama", SERVER_URL),
+        ("MCP servers", ", ".join(agent.tools.mcp.enabled) if agent.tools.mcp and agent.tools.mcp.enabled else "None"),
         ("Web search", os.getenv("LOCALCODE_SEARCH_PROVIDER", "searxng")),
         ("Shell", SHELL_DESCRIPTION),
         ("Workspace", str(agent.tools.root)),
         ("Instructions", str(agent.instructions) if agent.instructions else "No project instructions"),
         ("Context", f"{fmt_tokens(agent.ctx_used)} / {fmt_tokens(NUM_CTX)} ({pct}%)"),
-        ("Approvals", {"yolo": yolo_label() + " · All approvals bypassed (/yolo to disable)",
+        ("Approvals", {"yolo": yolo_label() + " · Standard approvals bypassed (/yolo to disable)",
                        "auto": "Auto: safe actions approved, risky ones asked (/auto)",
                        "ask": "Ask before writes, commands, web searches and fetches"}[agent.tools.approvals()]),
         ("Plan mode", "On: read and search only (/plan)" if agent.tools.plan else "Off"),
@@ -2585,7 +2765,7 @@ class Screen:
         if self.agent.tools.plan:
             return "  " + yellow("⏸ plan mode: read and search only") + dim(" (/plan to let it make changes)")
         if self.agent.tools.auto_approve:
-            return "  " + red("⚠ All approvals bypassed · /yolo to disable")
+            return "  " + red("⚠ Standard approvals bypassed · /yolo to disable")
         if self.agent.tools.auto:
             return "  " + cyan("⏵ auto mode: safe actions approved") + dim(" (/auto to turn off)")
         return dim("  / commands · Ctrl-R history · Shift-Enter newline")
@@ -2784,7 +2964,7 @@ class Screen:
             self.redraw_all()  # shrink the composer and return to the newest output
         if isinstance(result, BaseException):
             raise result
-        if result and (not self.history or self.history[-1] != result):
+        if result and not result.lstrip().startswith("/mcp add ") and (not self.history or self.history[-1] != result):
             self.history.append(result)
         if result.strip():
             if self.gap:
@@ -3222,6 +3402,10 @@ def main():
     if unattended_yolo:
         print(yolo_warning(), file=sys.stderr)
     tools = Tools(root, auto_approve=unattended_yolo, auto=args.auto and not unattended_yolo)
+    try:
+        tools.mcp = MCP(STATE_PATH.with_name("mcp.json"))
+    except (OSError, ValueError) as error:
+        print(red(f"MCP disabled: {error}"), file=sys.stderr)
     agent = Agent(model, tools, direct_tools=args.direct_tools, checks=checks, stop_on_pass=args.stop_on_pass)
     options, _ = thinking_options(model)
     if args.think and args.think != "default":
@@ -3265,7 +3449,7 @@ def main():
         while True:
             try:
                 if tools.auto_approve and not screen.active:
-                    print(yolo_label() + red(" · All approvals bypassed · /yolo to disable"), file=sys.stderr)
+                    print(yolo_label() + red(" · Standard approvals bypassed · /yolo to disable"), file=sys.stderr)
                 if images and not screen.active:
                     print(dim(f"Attached images: {len(images)} · /image clear to remove"))
                 text = read_input(screen)
@@ -3286,6 +3470,11 @@ def main():
                     cmd, _, rest = text.partition(" ")
                     if cmd in ("/exit", "/quit"):
                         return
+                    elif cmd == "/mcp":
+                        try:
+                            manage_mcp(agent, rest.strip(), screen.choose if screen.active else pick, screen)
+                        except (EOFError, KeyboardInterrupt):
+                            print(dim("MCP operation interrupted."))
                     elif cmd == "/image":
                         name = rest.strip()
                         if name == "clear":

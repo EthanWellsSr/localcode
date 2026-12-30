@@ -79,6 +79,48 @@ Search providers receive the query. Keep private information out of searches. Us
 
 `web_fetch` loads an http or https page and gives the model its readable text: scripts, styles and menus are dropped, and only the page's main content is kept when it marks one. Headings, lists, links and code blocks come through as Markdown. JSON and plain text pass through unchanged, and long pages come in parts. When it encounters a Google search URL, a recognized CAPTCHA or an HTTP 403 or 429 response, it suggests using `web_search` to find another source. On macOS it uses the system's root certificates if your Python install doesn't have its own.
 
+### Optional MCP servers
+
+Use [MCPorter](https://github.com/openclaw/mcporter) to connect local stdio servers and remote HTTP servers. The base client needs no extra Python packages. For MCP, install MCPorter separately (tested with 0.20.1 and Node 24) and make `mcporter` available on PATH, or set `LOCALCODE_MCPORTER` to its executable path. On Linux x64 localcode also recognizes an isolated installation of `node-linux-x64` and `mcporter` under `~/.local/share/localcode-mcp/node_modules`.
+
+Open `/mcp` for the picker or use `/mcp help`. For example, with a local server you already trust, replace the paths below with your own.
+
+```text
+/mcp add docs -- /absolute/path/to/python /absolute/path/to/server.py
+/mcp list
+/mcp enable docs
+/mcp tools docs
+/mcp permissions docs
+```
+
+- For HTTP, use `/mcp add docs https://example.org/mcp`. Use `/mcp auth docs` to start browser sign-in for an OAuth server. Tool calls do not launch sign-in.
+- To copy a single definition, use `/mcp import opencode /path/to/opencode.json` or `/mcp import codex`. The optional path selects a specific config. The picker also supports Claude Code, Claude Desktop, Cursor, VS Code and Windsurf. Host-specific approval settings and workspace metadata do not transfer.
+- Use `/mcp disable docs` to stop future calls or `/mcp remove docs` to forget the definition. Neither uninstalls software or revokes remote credentials.
+
+New and imported servers start disabled. Inspect their commands, arguments, environment and destinations in `~/.config/localcode/mcp.json` (or `$XDG_CONFIG_HOME/localcode/mcp.json`) before enabling. Only enable trusted servers. Even discovery can start a local program with your user permissions or contact a remote system. MCPorter receives only the selected definition, with automatic editor imports disabled. Use environment references for secrets. Imports can copy credentials into the settings file. Avoid pasting secrets into commands.
+
+For example, this server definition keeps a mail server disabled until you review it. Replace the example URL and tool names with those from your server. Restart localcode after editing the file directly.
+
+```json
+{
+  "servers": {
+    "mail": {
+      "enabled": false,
+      "config": {"baseUrl": "https://example.org/mcp"},
+      "readOnly": ["search_mail"],
+      "trusted": [],
+      "alwaysAsk": ["send_mail", "delete_mail"]
+    }
+  }
+}
+```
+
+Use `/status` to check which servers are enabled. If a tool is missing, run `/mcp tools NAME` to refresh the list. Check the server's launch arguments and environment if the tool still doesn't appear. Localcode can only call tools the server advertises.
+
+When servers are enabled the model gets two tools, `mcp_list` and `mcp_call`. Discovery fetches tool descriptions and schemas on demand. For example, ask “Use the docs MCP server to look up URL parsing.” Catalogs are cached for five minutes. Run `/mcp tools docs` to refresh. Each operation runs MCPorter separately, so a local server should tolerate restarts. Text and structured results go to the model. Binary attachments are omitted.
+
+**Permissions** apply to one server and tool at a time. Manual mode asks before discovery and calls. Auto mode allows discovery but asks before calls unless you explicitly trust a tool. Plan mode blocks calls unless you mark the tool read-only. A server's own read-only hint cannot grant access. The **Require approval even in YOLO mode** setting takes precedence over trust and session approvals. Use it for actions such as sending mail or deleting records. Only allow read-only access when you know what a tool does.
+
 ### File handling and verification
 
 Long files are returned in pages with the exact `offset` to read next. If the model repeats a read on an unchanged file, localcode returns the requested lines again so the model can use them directly. Asking for more lines, or reading again after a failed edit, returns the text.
@@ -99,7 +141,7 @@ Auto mode is on by default. It approves actions that are clearly safe and still 
 
 ### ⚠ YOLO MODE
 
-YOLO mode bypasses all tool approval prompts. The model can delete files, read outside the project, run destructive commands, push changes and send sensitive data over the network. Some actions cannot be undone. Plan mode still limits which tools can run.
+YOLO mode bypasses standard approval prompts. MCP tools explicitly marked to require approval still ask. The model can delete files, read outside the project, run destructive commands, push changes and send sensitive data over the network. Some actions cannot be undone. Plan mode still limits which tools can run.
 
 In an interactive session, type `/yolo` or start with `localcode --yolo`. The warning defaults to **Cancel**. Press Enter on that selection or Esc to keep your current approval settings. Select **Enable YOLO mode** and press Enter to proceed. The red **⚠ YOLO MODE** indicator stays visible while approvals are bypassed. Type `/yolo` again to switch immediately to ask mode, or `/auto` to switch to normal auto mode.
 
@@ -180,6 +222,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | Command | |
 | --- | --- |
 | `/model` | Open the model picker, then the thinking level when the model has one, then the context window; `/model <name> [level]` switches straight to one |
+| `/mcp` | Manage MCP servers, tool discovery, imports, authentication and per-tool approvals |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
 | `/image <path>` | Attach an image for the next prompt. Use `/image clear` to remove pending images or `/image` alone to paste |
@@ -192,7 +235,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/repair <command>` | Run a command; while it fails, the model fixes the project and localcode runs it again (up to 5 attempts) |
 | `/plan` | Toggle plan mode: the model can only read and search, and replies with a plan |
 | `/auto` | Toggle auto mode: approve safe edits, commands and fetches, ask about the rest |
-| `/yolo` | ⚠ YOLO MODE bypasses all tool approvals. Confirm to enable, repeat to disable |
+| `/yolo` | ⚠ YOLO MODE bypasses standard approvals. Confirm to enable, repeat to disable |
 | `/help` | Show commands and keys |
 | `/exit` | Quit |
 
@@ -238,6 +281,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 | `LOCALCODE_BASE_URL` | `http://localhost:8080/v1`: where the OpenAI-style server's API starts, `/v1` included |
 | `LOCALCODE_SEARCH_PROVIDER` | `searxng`, also supports `brave` and `ollama` independently of your model server |
 | `LOCALCODE_SEARXNG_URL` | `http://127.0.0.1:8888` (base URL without `/search`) |
+| `LOCALCODE_MCPORTER` | optional path to the MCPorter executable |
 | `LOCALCODE_API_KEY` | none; sent as a bearer token to the OpenAI-style server |
 
 `/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model.
