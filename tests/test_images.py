@@ -68,6 +68,23 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(screen.images[0]), PNG)
         self.assertIn("Attached images: 1", screen.hint_text())
 
+    @patch("sys.platform", "linux")
+    def test_file_manager_paste(self):
+        uri = (self.root / "a b.png").as_uri()
+        for helper in ("wl-paste", "xclip"):
+            with self.subTest(helper=helper), patch("shutil.which", side_effect=lambda cmd: cmd == helper), \
+                    patch("subprocess.run", side_effect=[
+                        Mock(returncode=1), Mock(returncode=0, stdout=f"# files\r\n{uri}\r\n".encode())]) as run:
+                self.assertEqual(base64.b64decode(lc.clipboard_image()), PNG)
+                self.assertEqual(run.call_args.args[0][-1], "text/uri-list")
+
+    def test_reject_unsafe_or_ambiguous_clipboard_files(self):
+        uri = (self.root / "a b.png").as_uri()
+        for value in ("https://example.com/test.png", "file://remote/a.png", "file:relative.png",
+                      "/tmp/a.png", uri + "\n" + uri, "file:///tmp/missing.txt"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                lc.copied_image_file(value.encode())
+
     def test_invalid_file(self):
         (self.root / "bad.png").write_text("hello")
         with self.assertRaises(ValueError):

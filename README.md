@@ -24,7 +24,7 @@ Then run `localcode` in a project folder. The installer needs only Python 3.9 or
 
 localcode uses only Python's standard library, so there's no pip or virtual environment: the installer puts the source in `~/.local/share/localcode` (Windows: `%LOCALAPPDATA%\localcode\src`) and a `localcode` command on your PATH. `localcode --update` updates it, and running the installer again does too. Run `localcode --uninstall` to remove a default installation.
 
-For `/copy` on Linux, install `xclip` (X11) or `wl-clipboard` (Wayland). Ubuntu 22.04 and later work; Ubuntu 20.04's Python 3.8 is too old.
+For `/copy` and image paste on Linux, install `xclip` (X11) or `wl-clipboard` (Wayland). Ubuntu 22.04 and later work; Ubuntu 20.04's Python 3.8 is too old.
 
 ### Other ways to install
 
@@ -134,13 +134,17 @@ Replies are rendered as Markdown while they stream: headings and **bold** in bol
 
 ## Images
 
-Attach files or paste clipboard images with an Ollama vision model on Linux, Windows or macOS.
+Attach files or paste clipboard images with a vision model on Ollama or an OpenAI-compatible server on Linux, Windows or macOS.
 
-Press **Ctrl+V** (Control+V on Mac) in the full-screen editor to attach a copied image, then type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own to read the clipboard. Windows uses Windows PowerShell in STA mode. macOS uses the system pasteboard through `osascript`. Linux uses `wl-paste`, `xclip`, or GNOME's `gjs` with GTK 3.
+Press **Ctrl+V** (Control+V on Mac) in the full-screen editor. Check for `Attached images: 1`, type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own.
+
+- **Linux** supports screenshots and individual image files copied from a file manager. On Ubuntu, use `sudo apt install wl-clipboard` for Wayland or `sudo apt install xclip` for X11. GNOME's `gjs` with GTK 3 can also read image pixels.
+- **Windows** uses Windows PowerShell in STA mode.
+- **macOS** reads the system pasteboard through `osascript`.
 
 Enter `/image screenshot.png` to attach a file. Repeat to attach more, or use `/image clear` to remove pending images. PNG, JPEG and WebP paths are relative to the project directory (`-C`). For a single task, run `localcode --image before.png --image after.png "What changed?"`.
 
-If Ollama doesn't report vision support, localcode keeps the prompt and images without sending them. Switch with `/model`, then enter `/retry`. Switching models drops previously sent images from context. The OpenAI-compatible backend doesn't support attachments.
+If the server doesn't report vision support, localcode rejects the image prompt before sending it. In interactive mode it keeps the prompt and images. Switch with `/model`, then enter `/retry`. Switching models drops previously sent images from context.
 
 ## Commands and keys
 
@@ -221,7 +225,9 @@ localcode can also use a server that speaks the OpenAI-style chat API, such as [
 LOCALCODE_API=openai LOCALCODE_BASE_URL=http://localhost:8080/v1 localcode
 ```
 
-Image attachments require Ollama. The server sets the context size and GPU use when it starts, so `/model` doesn't ask for a context size: localcode uses the size the server reports, else `LOCALCODE_NUM_CTX`, else 32k. Set `LOCALCODE_NUM_CTX` to the size the server runs at, so compaction happens before the server's limit. `/model` lists the models the server offers, without sizes, and offers no thinking levels. Downloading models is left to the server.
+For images, the selected model in `/models` must list `image` in `architecture.input_modalities` or `input_modalities`, or advertise `vision` in its capabilities when input modalities are absent.
+
+The server sets the context size and GPU use when it starts, so `/model` doesn't ask for a context size: localcode uses the size the server reports, else `LOCALCODE_NUM_CTX`, else 32k. Set `LOCALCODE_NUM_CTX` to the size the server runs at, so compaction happens before the server's limit. `/model` lists the models the server offers, without sizes, and offers no thinking levels. Downloading models is left to the server.
 
 On startup, localcode looks for `AGENTS.md` (any capitalization) in the project and quietly adds it to the system prompt. A line under the banner says whether it was found and ingested.
 

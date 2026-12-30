@@ -1,4 +1,5 @@
 """localcode with an OpenAI-style model server (LOCALCODE_API=openai), tested against a real local HTTP server."""
+import base64
 import io
 import json
 import os
@@ -102,6 +103,36 @@ class OpenAITest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             result = agent.run(text)
         return result, out.getvalue()
+
+    def test_image_request(self):
+        self.server.models = [{"id": "qwen4", "architecture": {"input_modalities": ["text", "image"]}}]
+        self.server.replies = [(200, sse(delta(content="a shape"), *finish()))]
+        agent = Agent("qwen4", Tools(self.root))
+        encoded = [base64.b64encode(data).decode() for data in
+                   (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"RIFF1234WEBP")]
+        with redirect_stdout(io.StringIO()):
+            agent.run("describe", images=encoded.copy())
+        parts = self.server.bodies()[0]["messages"][-1]["content"]
+        self.assertTrue(parts[0]["text"].endswith("describe"))
+        self.assertEqual(parts[1:], [{"type": "image_url", "image_url": {"url": f"data:image/{kind};base64,{data}"}}
+                                     for kind, data in zip(("png", "jpeg", "webp"), encoded)])
+
+    def test_reject_unverified_images_before_chat(self):
+        agent = Agent("qwen4", Tools(self.root))
+        for metadata in ({}, {"architecture": {"input_modalities": ["text"]}, "capabilities": ["vision"]}):
+            self.server.models = [{"id": "other", "input_modalities": ["image"]}, {"id": "qwen4", **metadata}]
+            images = ["image"]
+            with self.assertRaises(localcode.VisionError):
+                agent.run("describe", images=images)
+            self.assertEqual(images, ["image"])
+            self.assertFalse(agent.request_starts)
+            self.assertFalse(self.server.bodies())
+
+    def test_text_retry_keeps_image_parts(self):
+        messages = localcode.openai_messages([{"role": "user", "content": "look", "images": ["/9j/"]},
+                                             {"role": "user", "content": "retry"}])
+        self.assertEqual(len(messages), 1)
+        self.assertEqual([p["type"] for p in messages[0]["content"]], ["text", "image_url", "text"])
 
     def test_streamed_reply_with_reasoning_and_two_tool_calls_in_pieces(self):
         read = [delta(tool_calls=[{"index": 0, "id": "call_a", "type": "function",

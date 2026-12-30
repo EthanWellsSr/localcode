@@ -69,7 +69,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -370,12 +370,22 @@ def openai_messages(messages):
     without an assistant reply between (tool calls and results don't count as one)."""
     out, pending = [], []
 
-    def add_user(text):
+    def add_user(text, images=None):
         last = out[-1] if out else None
-        if last and last["role"] in ("user", "tool") and isinstance(last.get("content"), str):
-            last["content"] += "\n\n" + text
+        if last and (last["role"] == "user" or (last["role"] == "tool" and not images)):
+            if isinstance(last["content"], list):
+                last["content"].append({"type": "text", "text": text})
+            else:
+                last["content"] += "\n\n" + text
         else:
-            out.append({"role": "user", "content": text})
+            last = {"role": "user", "content": text}
+            out.append(last)
+        if images:
+            if isinstance(last["content"], str):
+                last["content"] = [{"type": "text", "text": last["content"]}]
+            for image in images:
+                mime = image_mime(base64.b64decode(image[:16]))
+                last["content"].append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image}"}})
 
     def answer_pending():
         while pending:
@@ -406,7 +416,7 @@ def openai_messages(messages):
                 sent["tool_calls"] = calls
             out.append(sent)
         elif role == "user" or (role == "system" and n > 0):
-            add_user(content)
+            add_user(content, message.get("images"))
         else:
             out.append({"role": role, "content": content})
     answer_pending()
@@ -1289,20 +1299,39 @@ class VisionError(RuntimeError):
 
 
 def require_vision(model):
-    if OPENAI:
-        raise VisionError("Image attachments require the Ollama backend.")
     try:
-        caps = ollama("/api/show", {"model": model}).get("capabilities")
+        if OPENAI:
+            entry = next((m for m in openai_models() if m["id"] == model), {})
+            arch = entry.get("architecture")
+            inputs = arch.get("input_modalities") if isinstance(arch, dict) else None
+            if inputs is None:
+                inputs = entry.get("input_modalities")
+            if isinstance(inputs, list):
+                supported = "image" in inputs
+            else:
+                caps = entry.get("capabilities")
+                supported = isinstance(caps, list) and "vision" in caps
+        else:
+            caps = ollama("/api/show", {"model": model}).get("capabilities")
+            supported = isinstance(caps, list) and "vision" in caps
     except (OSError, RuntimeError, ValueError) as error:
         raise VisionError(f"Couldn't verify image support for {model}: {error}") from error
-    if not isinstance(caps, list) or "vision" not in caps:
+    if not supported:
         raise VisionError(f"{model} doesn't advertise vision support. Choose a vision model with /model.")
 
 
+def image_mime(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise ValueError("Expected a PNG, JPEG or WebP image.")
+
+
 def encode_image(data):
-    if not (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")) or
-            (data.startswith(b"RIFF") and data[8:12] == b"WEBP")):
-        raise ValueError("Expected a PNG, JPEG or WebP image.")
+    image_mime(data)
     return base64.b64encode(data).decode("ascii")
 
 
@@ -1357,6 +1386,22 @@ function run() {
 """
 
 
+def copied_image_file(data):
+    """Handle a file manager's URI list, never paths from ordinary clipboard text."""
+    uris = [line for line in data.decode("utf-8").splitlines() if line and not line.startswith("#")]
+    if len(uris) != 1:
+        raise ValueError("Copy one image file at a time.")
+    uri = urllib.parse.urlsplit(uris[0])
+    path = Path(urllib.parse.unquote(uri.path))
+    if (uri.scheme != "file" or uri.netloc not in ("", "localhost") or not path.is_absolute()
+            or uri.query or uri.fragment or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp")):
+        raise ValueError("Copy a local PNG, JPEG or WebP file.")
+    try:
+        return file_image(path.parent, path.name)
+    except OSError as error:
+        raise ValueError("Couldn't read the copied image file.") from error
+
+
 def clipboard_image():
     if sys.platform == "win32":
         commands = [["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", WINDOWS_PASTE]]
@@ -1364,7 +1409,9 @@ def clipboard_image():
         commands = [["/usr/bin/osascript", "-l", "JavaScript", "-e", MAC_PASTE]]
     elif sys.platform.startswith("linux"):
         commands = [["wl-paste", "--no-newline", "--type", "image/png"],
+                    ["wl-paste", "--no-newline", "--type", "text/uri-list"],
                     ["xclip", "-selection", "clipboard", "-out", "-target", "image/png"],
+                    ["xclip", "-selection", "clipboard", "-out", "-target", "text/uri-list"],
                     ["gjs", "-c", GTK_PASTE]]
     else:
         raise ValueError("Image paste is unavailable here. Use /image <path>.")
@@ -1378,6 +1425,8 @@ def clipboard_image():
         except (OSError, subprocess.TimeoutExpired):
             continue
         if result.returncode == 0 and result.stdout:
+            if command[-1] == "text/uri-list":
+                return copied_image_file(result.stdout)
             if command[0] in ("wl-paste", "xclip"):
                 return encode_image(result.stdout)
             try:
@@ -1386,7 +1435,7 @@ def clipboard_image():
                 continue
     if not available and sys.platform.startswith("linux"):
         raise ValueError("Install wl-clipboard or xclip, or use /image <path>.")
-    raise ValueError("Couldn't read a clipboard image. Copy an image or use /image <path>.")
+    raise ValueError("No readable clipboard image. Copy image pixels or use /image <path> for a file.")
 
 
 COMMANDS = {
