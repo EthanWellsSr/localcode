@@ -2,6 +2,12 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.14.0 — 2026-12-30
+
+- Browse Ollama, llama.cpp routers and OpenAI-compatible endpoints together. Switch providers in a session with `/model` and keep thinking and context preferences per provider and model.
+- Manage endpoints with `/providers`, refresh with `/models`, and inspect memory with `/gpu`. Opt in to `/load`, `/unload` and automatic release of the previous selection on managed local servers.
+- Respect the llama.cpp router preset context when the model advertises a larger training limit.
+
 ## v1.13.0 — 2026-12-30
 
 - Connect local and remote MCP servers through optional MCPorter. Use `/mcp` to add or import disabled servers, review tools, sign in and manage permissions. Models discover schemas on demand.

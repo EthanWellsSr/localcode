@@ -1,6 +1,6 @@
 # localcode
 
-A terminal coding agent built around local [Ollama](https://ollama.com) models. Python 3.9+ and the standard library only.
+A terminal coding agent for [Ollama](https://ollama.com), llama.cpp and OpenAI-compatible models. Python 3.9+ and the standard library only.
 
 ![An illustrative localcode session rendered from the terminal interface, showing the multiline composer and session status](docs/terminal-preview.svg)
 
@@ -172,7 +172,7 @@ Local models make mistakes that hosted ones rarely do. localcode catches the com
 
 localcode runs full-window on the terminal's alternate screen, like `vim` or `htop`: your earlier terminal output is out of view while it runs and comes back unchanged when you quit. A compact header shows the workspace, leaving room for the conversation. The input stays pinned at the bottom, above the model, approval mode, context usage, and last reply's speed. A context meter appears in wider windows; narrow windows use a percentage.
 
-The welcome screen shows the version and tells you whether project instructions were loaded. Try `/status` for the full session details, including your Ollama address. It doesn't call the model or consume context.
+The welcome screen shows the version and tells you whether project instructions were loaded. Try `/status` for the full session details, including your model server address. It doesn't call the model or consume context.
 
 Scroll back through the conversation with the mouse wheel, PgUp/PgDn or Shift+↑/↓, including while the model is thinking or streaming and while an approval prompt waits, so you can read a long diff before answering. Output is kept while you scroll; scroll down or press PgDn to return to the newest output. Other keys typed while the model is working are ignored, so wait for the prompt before typing your next message. Because the mouse wheel is handled by localcode, selecting text with the mouse needs your terminal's override key held while dragging (Fn in Terminal.app, Option in iTerm2). Use `--plain` if you prefer native terminal scrolling, selection, or a simpler display. `NO_COLOR=1` also uses inline prompts without color. Piped output stays plain Markdown.
 
@@ -223,7 +223,12 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | --- | --- |
 | `/model` | Open the model picker, then the thinking level when the model has one, then the context window; `/model <name> [level]` switches straight to one |
 | `/mcp` | Manage MCP servers, tool discovery, imports, authentication and per-tool approvals |
-| `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
+| `/models` | Refresh available libraries and open the picker |
+| `/providers` | List, add or remove endpoints (see below) |
+| `/gpu` | List loaded models and NVIDIA memory usage when available |
+| `/load [name]` | Preload the current or named model on a managed server |
+| `/unload` | Release the selected managed model until the next prompt |
+| `/status` | Show the model, server address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
 | `/image <path>` | Attach an image for the next prompt. Use `/image clear` to remove pending images or `/image` alone to paste |
 | `/retry` | Resend a rejected image prompt after switching models |
@@ -270,7 +275,7 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 
 | Env var | Default |
 | --- | --- |
-| `LOCALCODE_MODEL` | the last model you picked; `/model` lists every model installed in Ollama |
+| `LOCALCODE_MODEL` | the last model you picked, optionally qualified as `provider::model` |
 | `LOCALCODE_NUM_CTX` | the size picked in `/model` for that model, else `131072` (128k, or the model's maximum if smaller); setting it overrides the picker |
 | `OLLAMA_HOST` | `http://localhost:11434` |
 | `LOCALCODE_NUM_GPU` | Ollama's choice; `999` puts every layer of the model on the GPU (see Model notes) |
@@ -287,6 +292,39 @@ Use `/export notes.md` to keep the conversation in your project, or `/export` fo
 `/model` asks for the context window after the model (and thinking level): 32k, 64k, 128k, or the model's own maximum, never more than the model supports. It defaults to 128k and is saved per model.
 
 When the next request would pass 85% of the context window, the model writes a summary of the conversation so far (what you asked, what it changed, what it learned about the code, what's left) and the summary replaces the earlier messages; your current request and its two most recent tool steps stay word for word. This happens once each time the window fills, with a one-line notice, and the work carries on. Sizes come from Ollama's own token counts. If the current work alone is still too big, localcode stops and asks for a narrower request. `/export` and `/handoff` still see the whole conversation. There is no limit on the number of steps in a task; localcode stops a model that keeps repeating the same tool call, and Ctrl-C stops a task at any time.
+
+### Switching providers
+
+With no provider file, localcode uses Ollama by default. To combine servers, create `~/.config/localcode/providers.json` (under `XDG_CONFIG_HOME` when set). For example, on a dedicated local GPU:
+
+```json
+{
+  "ollama": {"kind":"ollama","url":"http://127.0.0.1:11434","managed":true},
+  "llama": {"kind":"llama","url":"http://127.0.0.1:8080/v1","managed":true}
+}
+```
+
+Run `localcode` without `LOCALCODE_API`. Explicitly setting that variable pins one backend for legacy scripts. Choose with `/model` or run `localcode -m llama::my-model`. Short names work when unique. Switching keeps conversation text, removes previously sent images, and uses the selected endpoint for subsequent prompts. Only add endpoints you trust with that history. Use `/clear` before changing trust boundaries.
+
+Use `/providers add NAME KIND URL [managed]` and `/providers remove NAME`. Restart after creating the first provider list. Include every endpoint you want listed. For example, add a generic server with `/providers add studio openai http://localhost:1234/v1`. For a bearer token add `"key_env":"MY_SERVER_KEY"` to that endpoint and set the named environment variable. The shared picker skips offline endpoints.
+
+Management defaults to off. Opt in only for local Ollama and llama.cpp routers on loopback. Switching between managed models releases the previous selection and preloads the new one. A server can also evict models according to its own memory policy. Avoid management for shared servers. LocalCode checks router slots before unloading, but Ollama cannot tell which client owns a model. If loading fails, the previous selection remains and may need to reload. Cold starts can take minutes.
+
+Run a recent llama.cpp build with one preset per GGUF model, for example:
+
+```sh
+llama-server --host 127.0.0.1 --port 8080 --models-preset models.ini --models-max 1 --models-autoload
+```
+
+```ini
+version = 1
+[my-model]
+model = /absolute/path/to/model.gguf
+ctx-size = 8192
+parallel = 1
+```
+
+Start the servers separately. Edit the preset file for model-specific offload, cache and sampling options. Restart the router after editing presets, then refresh with `/models`. For a single-model llama.cpp server use kind `openai` without management.
 
 ### Other model servers
 
@@ -327,7 +365,7 @@ localcode -m <model> --direct-tools
 
 Some models print tool calls as text instead of returning them as structured calls (qwen2.5-coder writes bare JSON; qwen3-coder writes `<function=...>` XML). localcode parses both formats.
 
-`/model` lists the models installed in Ollama. Download more with `ollama pull <model>`.
+`/model` includes installed Ollama models when Ollama is configured. Download more with `ollama pull <model>`.
 
 On Linux with an NVIDIA card, Ollama's quantized context cache halves the memory the context takes, at a small cost in
 accuracy that varies by model. To turn it on, run

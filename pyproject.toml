@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localcode"
-version = "1.13.0"
-description = "A terminal coding agent built around local Ollama models"
+version = "1.14.0"
+description = "A terminal coding agent for Ollama and OpenAI-compatible models"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []
@@ -14,4 +14,4 @@ dependencies = []
 localcode = "localcode:main"
 
 [tool.setuptools]
-py-modules = ["localcode", "localcode_ui", "localcode_os", "localcode_mcp", "tools"]
+py-modules = ["localcode", "localcode_ui", "localcode_os", "localcode_mcp", "localcode_providers", "tools"]

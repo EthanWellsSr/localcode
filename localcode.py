@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""localcode: a terminal coding agent built around local Ollama models.
+"""localcode: a terminal coding agent for Ollama and OpenAI-compatible servers.
 
 Usage:
     python3 localcode.py                     # interactive REPL
@@ -44,6 +44,7 @@ from localcode_ui import (
 )
 
 import tools
+import localcode_providers as providers
 from localcode_mcp import MCP, clean, valid_name
 from tools import (
     DIRECT_TOOL_FORMAT, DIRECT_TOOL_NOTE, MCP_NAMES, direct_tool_format,
@@ -71,7 +72,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -561,6 +562,15 @@ def openai_context(model):
     for entry in entries:
         if entry["id"] != model:
             continue
+        status = entry.get("status")
+        args = status.get("args", []) if isinstance(status, dict) else []
+        if isinstance(args, list) and "--ctx-size" in args:
+            try:
+                size = int(args[args.index("--ctx-size") + 1])
+                if size > 0:
+                    return size
+            except (ValueError, TypeError, IndexError):
+                pass
         for source in (entry, entry.get("meta") or {}):
             for key in ("context_length", "max_model_len", "loaded_context_length", "context_window", "n_ctx"):
                 if isinstance(source.get(key), int) and source[key] > 0:
@@ -1501,6 +1511,11 @@ COMMANDS = {
     "/image": "attach a file with /image <path>, paste with /image, or remove with /image clear",
     "/retry": "resubmit the last rejected image prompt",
     "/model": "pick a model, or /model <name> to switch straight to one",
+    "/models": "refresh and browse model libraries",
+    "/providers": "list endpoints or add/remove a provider",
+    "/load": "preload a managed model, optionally by name",
+    "/unload": "release the selected managed model",
+    "/gpu": "show GPU memory and loaded models",
     "/status": "show model, workspace, context, and approvals",
     "/history": "search past prompts and put one back in the editor",
     "/copy": "copy the last reply to the clipboard",
@@ -1717,7 +1732,75 @@ def save_state(**updates):
         pass  # remembering the model is a convenience; never fail over it
 
 
+PROVIDERS = {}
+ACTIVE = ""
+
+
+def model_key(model):
+    return ACTIVE + "::" + model if ACTIVE else model
+
+
+def activate(name):
+    global ACTIVE, OPENAI, BASE_URL, API_KEY, SERVER_NAME, SERVER_URL, OLLAMA_HOST
+    provider = PROVIDERS[name]
+    ACTIVE = SERVER_NAME = name
+    SERVER_URL = provider.url
+    OPENAI = provider.kind != "ollama"
+    API_KEY = os.getenv(provider.key_env, "") if provider.key_env else ""
+    if OPENAI:
+        BASE_URL = provider.url
+    else:
+        OLLAMA_HOST = provider.url
+
+
+def manage_providers(command):
+    path = STATE_PATH.with_name("providers.json")
+    if command:
+        parts = command.split()
+        updated = providers.read_providers(path)
+        if len(parts) in (4, 5) and parts[0] == "add" and (len(parts) == 4 or parts[4] == "managed"):
+            _, name, kind, url = parts[:4]
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in updated:
+                raise ValueError("Choose a new provider name using letters, digits, - or _")
+            updated[name] = providers.Provider(kind, url.rstrip("/"), len(parts) == 5)
+        elif len(parts) == 2 and parts[0] == "remove" and parts[1] in updated:
+            if parts[1] == ACTIVE:
+                raise ValueError("Switch away from that provider first")
+            del updated[parts[1]]
+        else:
+            raise ValueError("/providers add NAME ollama|llama|openai URL [managed] or /providers remove NAME")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({k: vars(v) for k, v in updated.items()}, indent=2), encoding="utf-8")
+        if ACTIVE:
+            PROVIDERS.clear()
+            PROVIDERS.update(updated)
+        else:
+            print("Restart without LOCALCODE_API to use the provider list.")
+    for name, endpoint in providers.read_providers(path).items():
+        print(name, endpoint.kind, endpoint.url, "managed" if endpoint.managed else "unmanaged",
+              "(selected)" if ACTIVE == name else "")
+    print(f"Settings {path} · /providers add NAME KIND URL [managed] · /providers remove NAME")
+
+
+def gpu_status():
+    if shutil.which("nvidia-smi"):
+        result = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total",
+                                 "--format=csv"], capture_output=True, text=True, timeout=5)
+        print(result.stdout.strip() or "GPU memory unavailable")
+    else:
+        print("GPU memory unavailable without nvidia-smi")
+    for name, endpoint in (PROVIDERS or {SERVER_NAME: providers.Provider(
+            "openai" if OPENAI else "ollama", SERVER_URL)}).items():
+        try:
+            print(name, "·", ", ".join(sorted(endpoint.loaded())) or "none loaded"
+                  if endpoint.kind != "openai" else "load status unavailable")
+        except (OSError, ValueError, KeyError) as error:
+            print(name, "·", error)
+
+
 def list_models():
+    if PROVIDERS:
+        return sorted(providers.catalog(PROVIDERS)[0])
     if OPENAI:
         return sorted(m["id"] for m in openai_models())
     return sorted(m["name"] for m in ollama("/api/tags").get("models", []))
@@ -1726,6 +1809,26 @@ def list_models():
 def model_details():
     """Installed models with size, parameter count, and whether they support tool calling. An OpenAI-style server
     reports none of these, so its models have no size and are taken to support tools."""
+    if PROVIDERS:
+        entries, errors = providers.catalog(PROVIDERS)
+        for name, error in errors.items():
+            print(yellow(f"{name} unavailable · {error}"))
+        loaded = set()
+        for name, endpoint in PROVIDERS.items():
+            if endpoint.kind == "ollama" and name not in errors:
+                try:
+                    loaded.update(name + "::" + model for model in endpoint.loaded())
+                except (OSError, ValueError, KeyError):
+                    pass
+        rows = []
+        for key, entry in sorted(entries.items()):
+            size = entry.get("size")
+            label = f"  {size / 1e9:.1f} GB" if isinstance(size, int) else ""
+            status = entry.get("status")
+            if key in loaded or isinstance(status, dict) and status.get("value") == "loaded":
+                label += "  · loaded"
+            rows.append({"name": key, "label": label})
+        return rows
     if OPENAI:
         return [{"name": name, "size": None, "params": "", "tools": True} for name in list_models()]
     details = []
@@ -1801,13 +1904,17 @@ def thinking_options(model):
 
 def saved_thinking(model, options):
     """The level saved for this model, if the model still offers it."""
-    level = load_state().get("thinking", {}).get(model)
+    levels = load_state().get("thinking", {})
+    level = levels.get(model_key(model), levels.get(model))
     return level if level in options else None
 
 
 def save_thinking(model, level):
+    model = model_key(model)
     levels = {k: v for k, v in load_state().get("thinking", {}).items() if k != model}
-    save_state(thinking={**levels, **({model: level} if level else {})})
+    if ACTIVE or level:
+        levels[model] = level
+    save_state(thinking=levels)
 
 
 def pick_thinking(model, current, options, default=None, chooser=pick):
@@ -1848,7 +1955,8 @@ def context_for(model, max_ctx=None):
         return NUM_CTX_OVERRIDE
     if OPENAI:  # the server sets the context when it starts; going over it fails the request
         return max_ctx or OPENAI_FALLBACK_CTX
-    saved = load_state().get("context", {}).get(model)
+    sizes = load_state().get("context", {})
+    saved = sizes.get(model_key(model), sizes.get(model))
     if isinstance(saved, int) and saved > 0:
         return saved
     return min(DEFAULT_NUM_CTX, max_ctx) if max_ctx else DEFAULT_NUM_CTX
@@ -1860,6 +1968,7 @@ def set_context(size):
 
 
 def save_context(model, size):
+    model = model_key(model)
     sizes = {k: v for k, v in load_state().get("context", {}).items() if k != model}
     save_state(context={**sizes, model: size})
 
@@ -1888,6 +1997,14 @@ def thinking_label(agent):
 
 def pick_model(current, chooser=pick):
     models = model_details()
+    if not models:
+        raise ValueError("No models available. Check /providers.")
+    if PROVIDERS:
+        names = [m["name"] for m in models]
+        current = model_key(current) if current else None
+        i = chooser([m["name"] + m["label"] + ("  (current)" if m["name"] == current else "") for m in models],
+                    names.index(current) if current in names else 0, "Choose a provider and model")
+        return names[i] if i is not None else None
     width = min(35, max(visible_len(m["name"]) for m in models)) if models else 0
 
     rows = [(f"{abbreviate(m['name'], width):<{width}}  {m['params']:>6}  {m['size'] / 1e9:5.1f} GB"
@@ -2183,7 +2300,8 @@ EDITOR_HISTORY_PATH = STATE_PATH.parent / "history.jsonl"
 
 def header_lines(agent, width, height):
     """Keep the identity visible without spending the conversation's screen space."""
-    title = "  " + cyan("◆") + " " + bold("localcode") + dim(f" v{VERSION}  /  {'OpenAI-style server' if OPENAI else 'Ollama'}")
+    backend = ACTIVE or ("OpenAI-style server" if OPENAI else "Ollama")
+    title = "  " + cyan("◆") + " " + bold("localcode") + dim(f" v{VERSION}  /  {backend}")
     if height < 16:
         return [title]
     project = abbreviate(short_path(agent.tools.root), max(1, width - 4))
@@ -2800,7 +2918,7 @@ class Screen:
                 except (urllib.error.URLError, OSError):
                     self.models = []
             q = t[len("/model "):]
-            return [("/model " + m, m, "current" if m == self.agent.model else "")
+            return [("/model " + m, m, "current" if m == model_key(self.agent.model) else "")
                     for m in self.models if q.casefold() in m.casefold()]
         if t.startswith("/") and " " not in t:
             query = t[1:].casefold()
@@ -3316,7 +3434,7 @@ def start_ollama():
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="localcode", description="Coding agent for local Ollama models")
+    ap = argparse.ArgumentParser(prog="localcode", description="Coding agent for Ollama and OpenAI-compatible models")
     ap.add_argument("prompt", nargs="*", help="run one task and exit")
     ap.add_argument("--image", action="append", default=[], metavar="PATH",
                     help="attach an image to the first prompt (repeatable, relative to -C)")
@@ -3363,7 +3481,17 @@ def main():
     if args.stop_on_pass and not checks:
         ap.error("--stop-on-pass requires --check")
 
-    if OPENAI:
+    global PROVIDERS
+    if not os.environ.get("LOCALCODE_API"):
+        try:
+            PROVIDERS = providers.read_providers(STATE_PATH.with_name("providers.json"))
+        except (ValueError, OSError) as error:
+            ap.error(str(error))
+    if PROVIDERS:
+        installed, errors = providers.catalog(PROVIDERS)
+        if not installed:
+            ap.error(f"No models available. Check providers.json. {errors}")
+    elif OPENAI:
         try:
             installed = list_models()
         except (urllib.error.URLError, OSError, ValueError, RuntimeError) as error:
@@ -3385,8 +3513,14 @@ def main():
                  "(https://ollama.com/library lists them), then start localcode again.")
     # -m flag, then LOCALCODE_MODEL, then the model picked last time; otherwise the user picks one
     model = args.model or os.environ.get("LOCALCODE_MODEL") or load_state().get("model")
+    previous = load_state().get("model")
+    if PROVIDERS:
+        previous = providers.resolve(previous, installed)
+        model = providers.resolve(model, installed) or model
+    elif model and "::" in model and model not in installed and not args.model and not os.getenv("LOCALCODE_MODEL"):
+        model = model.split("::", 1)[1]
     if model not in installed:
-        offered = "offered by the model server" if OPENAI else "installed"
+        offered = "available" if PROVIDERS else "offered by the model server" if OPENAI else "installed"
         problem = f"Model {model} isn't {offered}." if model else "No model is chosen yet."
         if args.prompt or not sys.stdin.isatty():
             sys.exit(red(problem) + ("" if model else " Choose one with -m.")
@@ -3395,7 +3529,18 @@ def main():
         model = pick_model(None)
         if not model:
             return
-        save_state(model=model)
+        if not PROVIDERS:
+            save_state(model=model)
+    if PROVIDERS:
+        target = model
+        name, model = target.split("::", 1)
+        activate(name)
+        try:
+            providers.prepare(PROVIDERS, target, previous, 0, False)
+        except (OSError, ValueError) as error:
+            ap.error(str(error))
+        if not args.model and not os.getenv("LOCALCODE_MODEL"):
+            save_state(model=target)
 
     # Explicit one-shot and piped invocations must not consume script input.
     unattended_yolo = args.yolo and (bool(args.prompt) or not sys.stdin.isatty())
@@ -3513,7 +3658,23 @@ def main():
                             screen.clear_conversation()
                         else:
                             print(dim("Conversation cleared. ") + instructions_status(agent.instructions))
-                    elif cmd in ("/model", "/models"):
+                    elif cmd == "/providers":
+                        manage_providers(rest.strip())
+                        screen.models = None
+                    elif cmd == "/gpu":
+                        gpu_status()
+                    elif cmd == "/unload":
+                        if not ACTIVE or not PROVIDERS[ACTIVE].managed:
+                            raise ValueError("Select a managed local provider first")
+                        if agent.model in PROVIDERS[ACTIVE].loaded():
+                            PROVIDERS[ACTIVE].change(agent.model, False)
+                        print("Released " + agent.model + ". The next prompt will load it again.")
+                    elif cmd in ("/model", "/models", "/load"):
+                        screen.models = None
+                        if cmd == "/load" and not rest.strip():
+                            rest = model_key(agent.model)
+                        if cmd == "/load" and not ACTIVE:
+                            raise ValueError("Configure a managed provider with /providers first")
                         name, _, level = rest.strip().partition(" ")
                         level = level.strip().lower()
                         chooser = screen.choose if screen.active else pick
@@ -3521,24 +3682,53 @@ def main():
                             name = pick_model(agent.model, chooser=chooser)
                             if not name:
                                 continue
+                        elif PROVIDERS:
+                            name = providers.resolve(name, list_models())
+                            if not name:
+                                raise ValueError("Unknown or ambiguous model. Pick one with /model.")
                         elif name not in list_models():
                             print(red(f"{name} isn't {'offered by the model server' if OPENAI else 'installed'}.")
                                   + dim(f" Run /model to pick from the {'ones it offers' if OPENAI else 'installed ones'}."))
                             continue
-                        options, default = thinking_options(name)
+                        old = ACTIVE
+                        previous = model_key(agent.model)
+                        target = name
+                        if PROVIDERS:
+                            provider, name = target.split("::", 1)
+                            activate(provider)
+                        try:
+                            options, default = thinking_options(name)
+                            max_ctx = model_max_context(name)
+                            size = context_for(name, max_ctx)
+                            picked_size = None
+                            if not rest.strip() and not NUM_CTX_OVERRIDE and not OPENAI:
+                                picked_size = pick_context(name, size, max_ctx, chooser=chooser)
+                                size = picked_size or size
+                            if PROVIDERS and (not level or level == "default" or level in options):
+                                preload = cmd == "/load" or PROVIDERS[ACTIVE].managed and target != previous
+                                if preload:
+                                    print(dim(f"Loading {target}…"), flush=True)
+                                providers.prepare(PROVIDERS, target, previous, size, preload)
+                        except (Exception, KeyboardInterrupt):
+                            if old:
+                                activate(old)
+                            raise
                         if level and level != "default" and level not in options:
+                            if old:
+                                activate(old)
                             print(red(f"{name} doesn't offer thinking level {level}.") + dim(
                                 f" It offers: {', '.join(['default'] + options)}." if options
                                 else " It has no thinking levels to choose in " + SERVER_NAME + "."))
                             continue
-                        if name != agent.model:
+                        if target != previous:
                             if any("images" in m for m in agent.messages):
                                 for message in agent.messages:
                                     message.pop("images", None)
                                 print(dim("Removed previous images from model context."))
+                            agent.placement_checked = None
                             agent.model = name
                             agent.think = saved_thinking(name, options)
-                            save_state(model=name)
+                            save_state(model=target)
                             print(dim("Switched to ") + bold(name) + dim(". The conversation carries over; /clear to start fresh."))
                         if level:
                             agent.think = None if level == "default" else level
@@ -3548,13 +3738,9 @@ def main():
                             if chosen:
                                 agent.think = think
                                 save_thinking(name, think)
-                        max_ctx = model_max_context(name)
-                        set_context(context_for(name, max_ctx))
-                        if not rest.strip() and not NUM_CTX_OVERRIDE and not OPENAI:
-                            size = pick_context(name, NUM_CTX, max_ctx, chooser=chooser)
-                            if size:
-                                set_context(size)
-                                save_context(name, size)
+                        set_context(size)
+                        if picked_size:
+                            save_context(name, size)
                         agent.bytes_per_token = None  # another model counts tokens differently
                         if screen.active:
                             screen.draw_header()
@@ -3599,7 +3785,10 @@ def main():
                     else:
                         print(red("Unknown command.") + " " + HELP)
                     continue
-            except (urllib.error.URLError, OSError, ValueError) as e:
+            except KeyboardInterrupt:
+                print(yellow("Command interrupted."))
+                continue
+            except (urllib.error.URLError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
                 print(red(f"Command failed: {e}") + dim(" Try again, or /exit to quit."))
                 continue
             try:
