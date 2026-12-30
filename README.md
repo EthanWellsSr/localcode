@@ -134,9 +134,9 @@ Replies are rendered as Markdown while they stream: headings and **bold** in bol
 
 ## Images
 
-File attachments work with Ollama vision models on Linux, Windows and macOS. Clipboard image paste is Linux-only.
+Attach files or paste clipboard images with an Ollama vision model on Linux, Windows or macOS.
 
-On Linux, press **Ctrl+V** in the full-screen editor to attach a copied image, then type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own to read the clipboard. Linux clipboard support uses `wl-paste`, `xclip`, or GNOME's `gjs` with GTK 3.
+Press **Ctrl+V** (Control+V on Mac) in the full-screen editor to attach a copied image, then type your question and press Enter. If the terminal intercepts Ctrl+V or you use `--plain`, enter `/image` on its own to read the clipboard. Windows uses Windows PowerShell in STA mode. macOS uses the system pasteboard through `osascript`. Linux uses `wl-paste`, `xclip`, or GNOME's `gjs` with GTK 3.
 
 Enter `/image screenshot.png` to attach a file. Repeat to attach more, or use `/image clear` to remove pending images. PNG, JPEG and WebP paths are relative to the project directory (`-C`). For a single task, run `localcode --image before.png --image after.png "What changed?"`.
 
@@ -153,7 +153,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/model` | Open the model picker, then the thinking level when the model has one, then the context window; `/model <name> [level]` switches straight to one |
 | `/status` | Show the model, Ollama address, workspace, instructions, context, and approvals |
 | `/history` | Search saved prompts; in full-screen mode, the selected prompt returns to editing without being sent |
-| `/image <path>` | Attach an image for the next prompt. Use `/image clear` to remove pending images or `/image` alone to paste on Linux |
+| `/image <path>` | Attach an image for the next prompt. Use `/image clear` to remove pending images or `/image` alone to paste |
 | `/retry` | Resend a rejected image prompt after switching models |
 | `/copy` | Copy the last assistant reply to the clipboard (`pbcopy` on macOS, the system clipboard on Windows) |
 | `/export [path]` | Save a Markdown conversation; defaults to a timestamped file in the workspace and refuses to overwrite files |
@@ -173,7 +173,7 @@ Enter `!<command>` to run a shell command in the project directory. The command,
 | --- | --- |
 | Mouse wheel, PgUp/PgDn, Shift+↑/↓ | Scroll back through the conversation |
 | ↑/↓ | Step through past entries (saved across sessions in `~/.config/localcode/history.jsonl`) |
-| Ctrl-V | Attach an image from the Linux clipboard in full-screen mode |
+| Ctrl-V | Attach an image from the clipboard in full-screen mode |
 | Ctrl-R | Search prompt history and return a selection to the editor without sending it |
 | Shift+Enter | Insert a newline; Enter sends. Long lines wrap below automatically; the composer grows to five rows, then scrolls vertically |
 | ↑/↓ in a multiline draft | Move between lines; Ctrl-A / Ctrl-E moves to the start/end of the current line |

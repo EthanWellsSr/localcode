@@ -69,7 +69,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -1323,12 +1323,51 @@ if (image) print(GLib.base64_encode(image.save_to_bufferv("png", [], [])[1]));
 """
 
 
+# Both helpers return base64 PNG so the terminal never handles binary clipboard data.
+WINDOWS_PASTE = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$image = [System.Windows.Forms.Clipboard]::GetImage()
+if ($null -ne $image) {
+    $stream = New-Object System.IO.MemoryStream
+    try {
+        $image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+        [Console]::Write([Convert]::ToBase64String($stream.ToArray()))
+    } finally {
+        $stream.Dispose()
+        $image.Dispose()
+    }
+}
+"""
+
+MAC_PASTE = """
+ObjC.import('AppKit')
+function run() {
+    const board = $.NSPasteboard.generalPasteboard
+    let png = board.dataForType($.NSPasteboardTypePNG)
+    if (!png.isNil()) return ObjC.unwrap(png.base64EncodedStringWithOptions(0))
+    const tiff = board.dataForType($.NSPasteboardTypeTIFF)
+    if (tiff.isNil()) return ''
+    const bitmap = $.NSBitmapImageRep.imageRepWithData(tiff)
+    if (bitmap.isNil()) return ''
+    png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
+    return png.isNil() ? '' : ObjC.unwrap(png.base64EncodedStringWithOptions(0))
+}
+"""
+
+
 def clipboard_image():
-    if not sys.platform.startswith("linux"):
-        raise ValueError("Image paste requires Linux. Use /image <path> to attach a file.")
-    commands = [["wl-paste", "--no-newline", "--type", "image/png"],
-                ["xclip", "-selection", "clipboard", "-out", "-target", "image/png"],
-                ["gjs", "-c", GTK_PASTE]]
+    if sys.platform == "win32":
+        commands = [["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", WINDOWS_PASTE]]
+    elif sys.platform == "darwin":
+        commands = [["/usr/bin/osascript", "-l", "JavaScript", "-e", MAC_PASTE]]
+    elif sys.platform.startswith("linux"):
+        commands = [["wl-paste", "--no-newline", "--type", "image/png"],
+                    ["xclip", "-selection", "clipboard", "-out", "-target", "image/png"],
+                    ["gjs", "-c", GTK_PASTE]]
+    else:
+        raise ValueError("Image paste is unavailable here. Use /image <path>.")
     available = False
     for command in commands:
         if not shutil.which(command[0]):
@@ -1339,9 +1378,13 @@ def clipboard_image():
         except (OSError, subprocess.TimeoutExpired):
             continue
         if result.returncode == 0 and result.stdout:
-            data = base64.b64decode(result.stdout) if command[0] == "gjs" else result.stdout
-            return encode_image(data)
-    if not available:
+            if command[0] in ("wl-paste", "xclip"):
+                return encode_image(result.stdout)
+            try:
+                return encode_image(base64.b64decode(result.stdout.strip(), validate=True))
+            except ValueError:
+                continue
+    if not available and sys.platform.startswith("linux"):
         raise ValueError("Install wl-clipboard or xclip, or use /image <path>.")
     raise ValueError("Couldn't read a clipboard image. Copy an image or use /image <path>.")
 
@@ -1370,7 +1413,7 @@ Keys:
   /          suggest commands (↑/↓ to choose, Tab to complete, Enter to run, Esc to close)
   ↑/↓        step through past entries
   PgUp/PgDn  scroll the conversation (mouse wheel also works)
-  Ctrl-V     attach a clipboard image (Linux full-screen mode)
+  Ctrl-V     attach a clipboard image (full-screen mode)
   Ctrl-R     search prompt history without sending it
   Shift-Enter insert a new line (Enter sends)
   Ctrl-D     quit on an empty line

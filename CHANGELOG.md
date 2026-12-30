@@ -2,6 +2,10 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.8.0 — 2026-12-29
+
+- Paste clipboard images on Windows and macOS with Ctrl+V in the full-screen editor or `/image` at either prompt.
+
 ## v1.7.0 — 2026-12-29
 
 - Attach PNG, JPEG or WebP files to Ollama prompts with `/image <path>` or repeatable `--image` on Linux, macOS and Windows. On Linux, Ctrl+V in the full-screen editor or `/image` alone attaches a clipboard image.

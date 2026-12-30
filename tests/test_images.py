@@ -43,10 +43,19 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(sent["images"][0]), PNG)
         self.assertTrue(sent["content"].endswith("describe"))
 
-    def test_non_linux_clipboard_suggests_file(self):
-        for platform in ("darwin", "win32"):
-            with patch("sys.platform", platform), self.assertRaisesRegex(ValueError, "/image <path>"):
-                lc.clipboard_image()
+    def test_desktop_clipboards(self):
+        for platform, helper in (("darwin", "/usr/bin/osascript"), ("win32", "powershell.exe")):
+            with self.subTest(platform=platform), patch("sys.platform", platform), \
+                    patch("shutil.which", return_value=helper), patch("subprocess.run") as run:
+                run.return_value = Mock(returncode=0, stdout=base64.b64encode(PNG) + b"\n")
+                self.assertEqual(base64.b64decode(lc.clipboard_image()), PNG)
+                command = run.call_args.args[0]
+                self.assertEqual(command[0], helper)
+                self.assertIn("-STA" if platform == "win32" else "JavaScript", command)
+                for output in (b"", b"\n", b"bad!", base64.b64encode(b"text")):
+                    run.return_value.stdout = output
+                    with self.assertRaisesRegex(ValueError, "/image <path>"):
+                        lc.clipboard_image()
 
     @patch("sys.platform", "linux")
     def test_paste_keeps_draft(self):
