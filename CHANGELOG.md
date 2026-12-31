@@ -2,6 +2,11 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.17.0 — 2026-12-31
+
+- Bundle Bubblewrap for Linux x86-64 and ARM64. Auto uses the bundled binary when the host supports it.
+- Sandbox Auto mode shell commands on macOS with Seatbelt. Host access still requires one-time approval. Windows retains per-command approval.
+
 ## v1.16.0 — 2026-12-31
 
 - Run Auto mode shell commands in a Bubblewrap workspace sandbox on Linux, with private temporary storage and isolated network access.

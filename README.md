@@ -137,9 +137,13 @@ Use `--stop-on-pass` with `--check` when the checks cover the whole request. loc
 
 Writes, edits, shell commands, web searches and fetches show a diff, command, query or URL and ask before running: `[Y]es / [n]o / [a]lways for this tool`. Enter accepts; `a` remembers that tool for the current session. The status line shows the approval mode; `/status` also lists tools you've allowed for the session.
 
-Auto mode is on by default. On Linux with Bubblewrap installed at `/usr/bin/bwrap` and working user namespaces, model shell commands run in a workspace sandbox. They can run scripts, builds, pipelines and redirects, and write to the project and a private temporary directory. The sandbox mounts system tools read-only, starts with a clean environment and a private home directory, and isolates network access. Existing top-level `.git`, `.agents`, `.codex` and `.aws` paths inside the project are mounted read-only. A command can still modify or delete ordinary project files, so review changes and use Auto in projects you trust.
+Auto mode is on by default. On Linux and macOS, model shell commands use a workspace sandbox when available. They can run scripts, builds, pipelines and redirects, and write to the project and a private temporary directory. The sandbox starts with a clean environment and a private home directory, restricts access to host files and network connections, and protects top-level `.git`, `.agents`, `.codex` and `.aws` paths inside the project. A command can still modify or delete ordinary project files.
 
-Commands that need host access, such as a Git push, dependency download or write to Git metadata, can request a separate one-time approval to run outside the sandbox. Failed sandbox commands are never automatically rerun. On macOS, Windows and Linux without Bubblewrap, Auto asks before each model shell command. If Bubblewrap cannot start, LocalCode reports the failure and requires approval to run on the host. Auto still allows project edits through the file tools and web access through the dedicated search and fetch tools. Use `--no-auto` or `/auto` to switch to Ask mode.
+- **Linux.** LocalCode includes Bubblewrap for x86-64 and ARM64 on glibc 2.38 or newer. It tries the bundled binary first and can fall back to `/usr/bin/bwrap` if already present. Linux must allow the helper to create user namespaces. Some distributions restrict this by executable path.
+- **macOS.** LocalCode uses the built-in Seatbelt sandbox through `/usr/bin/sandbox-exec` where available.
+- **Windows.** Auto asks before each model shell command.
+
+Commands that need host access, such as a Git push, dependency download or write to Git metadata, can request a separate one-time approval to run outside the sandbox. Failed sandbox commands are never automatically rerun. If neither sandbox backend is usable on the current machine, Auto asks before running a model shell command on the host. Auto still allows project edits through the file tools and web access through the dedicated search and fetch tools. Use `--no-auto` or `/auto` to switch to Ask mode.
 
 ### ⚠ YOLO MODE
 

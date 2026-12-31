@@ -5,11 +5,13 @@ import atexit
 from collections import deque
 from contextlib import ExitStack, nullcontext
 import fnmatch
+from functools import lru_cache
 from hashlib import sha256
 from html.parser import HTMLParser
 from itertools import chain, islice, repeat
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -684,10 +686,80 @@ def is_safe_command(command, root, request="", read_only=False):
 
 
 
-def workspace_command(command, root, read_only=False):
-    """Build an isolated Linux shell invocation, or return None when unavailable."""
-    bubblewrap = Path("/usr/bin/bwrap")
-    if sys.platform != "linux" or not os.access(bubblewrap, os.X_OK):
+PROTECTED_WORKSPACE_PATHS = (".git", ".agents", ".codex", ".aws")
+BUNDLED_BWRAP = {
+    "x86_64": "573236e5328ac2ebb08f59ae3a9805b4f8d12bdef14be8af4450d5463294985f",
+    "aarch64": "b3b829e18a7d43ee589dc37e351cb9480ff7301b493d8227b8c754294638b976",
+}
+
+
+@lru_cache(maxsize=4)
+def bubblewrap_works(path):
+    """Probe namespace setup without running any project code or mounting the workspace."""
+    try:
+        probe = subprocess.run([str(path), "--unshare-all", "--ro-bind", "/usr", "/usr",
+                                "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+                                "--", "/usr/bin/true"], cwd="/", capture_output=True, timeout=5)
+        return probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def bubblewrap_path():
+    machine = platform.machine()
+    digest = BUNDLED_BWRAP.get(machine)
+    path = Path(__file__).resolve().with_name("localcode_resources") / "bubblewrap" / ("bwrap-" + machine)
+    if digest:
+        try:
+            valid = sha256(path.read_bytes()).hexdigest() == digest
+        except OSError:
+            valid = False
+        if valid and bubblewrap_works(path):
+            return path
+    system = Path("/usr/bin/bwrap")
+    return system if bubblewrap_works(system) else None
+
+
+def seatbelt_command(command, root, scratch, read_only):
+    executable = "/usr/bin/sandbox-exec"
+    if not os.access(executable, os.X_OK) or root == Path("/") or not scratch:
+        return None
+    profile = [
+        "(version 1)", "(deny default)",
+        "(allow process-exec process-fork sysctl-read file-read-metadata)",
+        '(allow file-read* (subpath (param "WORKSPACE")) (subpath (param "SCRATCH")))',
+        '(allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))',
+        '(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") '
+        '(subpath "/sbin") (subpath "/opt/homebrew") (subpath "/Library/Developer") '
+        '(subpath "/Applications/Xcode.app") (literal "/dev/null") '
+        '(literal "/dev/random") (literal "/dev/urandom") '
+        '(literal "/private/etc/passwd") (literal "/private/etc/group") '
+        '(literal "/private/etc/localtime"))',
+    ]
+    params = ["-D", f"WORKSPACE={root}", "-D", f"SCRATCH={scratch}"]
+    if not read_only:
+        profile.append('(allow file-write* (subpath (param "WORKSPACE")))')
+        protected = {root / name for name in PROTECTED_WORKSPACE_PATHS}
+        protected.update(path.resolve() for path in tuple(protected))
+        for i, path in enumerate(sorted(protected)):
+            if path.is_relative_to(root) and path != root:
+                key = f"PROTECTED_{i}"
+                params.extend(("-D", f"{key}={path}"))
+                profile.append(f'(deny file-write* (subpath (param "{key}")))')
+    return [executable, *params, "-p", "\n".join(profile), "/usr/bin/env", "-i",
+            f"HOME={scratch}", f"TMPDIR={scratch}", "LANG=C.UTF-8",
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "/bin/bash", "-c", command]
+
+
+def workspace_command(command, root, read_only=False, scratch=None):
+    """Return an OS-enforced sandbox invocation, or None when none is available."""
+    if sys.platform == "darwin":
+        return seatbelt_command(command, root, scratch, read_only)
+    if sys.platform != "linux":
+        return None
+    bubblewrap = bubblewrap_path()
+    if bubblewrap is None:
         return None
     system_dirs = ("usr", "bin", "sbin", "lib", "lib64", "etc", "proc", "dev", "run")
     if root == Path("/") or root == Path("/tmp") or root.parts[1] in system_dirs:
@@ -702,7 +774,7 @@ def workspace_command(command, root, read_only=False):
         if Path(path).exists():
             args.extend(("--ro-bind", path, path))
     args.extend(("--ro-bind" if read_only else "--bind", str(root), str(root)))
-    for name in (".git", ".agents", ".codex", ".aws"):
+    for name in PROTECTED_WORKSPACE_PATHS:
         path = root / name
         target = path.resolve()
         if target.is_relative_to(root) and target != root and target.exists():
@@ -1465,18 +1537,21 @@ class Tools:
                 timeout = max(1, min(MAX_BASH_TIMEOUT, int(timeout or BASH_TIMEOUT)))
             except (TypeError, ValueError):
                 timeout = BASH_TIMEOUT
-            sandbox = None
-            if self.plan or (self.auto and not outside_workspace):
-                sandbox = workspace_command(command, self.root, read_only=self.plan)
-            if sandbox is None:
-                if self.plan:
-                    return "Error: a read-only shell sandbox is unavailable in plan mode."
-                if outside_workspace or (self.auto and not self.auto_approve):
-                    if not self.confirm("bash outside the workspace sandbox", command, mandatory=True):
+            with ExitStack() as stack:
+                sandbox = None
+                if self.plan or (self.auto and not outside_workspace):
+                    scratch = (Path(stack.enter_context(TemporaryDirectory(prefix="localcode-sandbox-"))).resolve()
+                               if sys.platform == "darwin" else None)
+                    sandbox = workspace_command(command, self.root, read_only=self.plan, scratch=scratch)
+                if sandbox is None:
+                    if self.plan:
+                        return "Error: a read-only shell sandbox is unavailable in plan mode."
+                    if outside_workspace or (self.auto and not self.auto_approve):
+                        if not self.confirm("bash outside the workspace sandbox", command, mandatory=True):
+                            return "User denied the command."
+                    elif not self.confirm("bash", ""):
                         return "User denied the command."
-                elif not self.confirm("bash", ""):
-                    return "User denied the command."
-            code, out = run_process(sandbox or command, self.root, timeout, shell=sandbox is None)
+                code, out = run_process(sandbox or command, self.root, timeout, shell=sandbox is None)
             out = clip_output(out.strip(), COMMAND_OUTPUT_BUDGET)
             status = f"exit code {code}" if code is not None else f"Error: command timed out after {timeout}s"
             if sandbox and code != 0 and not self.plan:
