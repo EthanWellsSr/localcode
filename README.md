@@ -42,6 +42,8 @@ pip3 install -e .
 
 localcode runs on Windows 10 and later, in Windows Terminal or the classic console. Install [Git for Windows](https://git-scm.com/download/win) too: localcode uses its Git Bash for shell commands, so the model's bash commands work as on macOS and Linux. Without Git Bash it falls back to PowerShell and tells the model to use PowerShell syntax; WSL's `bash.exe` is never used, because it runs inside Linux where your project's paths don't match. The installer reminds you if Git is missing (`winget install Git.Git`).
 
+**Auto mode on Windows asks for one-time approval for each model shell command.** Project edits through the file tools and built-in web search and fetch still work in Auto mode without individual approval. See [Auto mode and approvals](#auto-mode-and-approvals).
+
 Commands run in a Windows job object, so a timeout, Ctrl-C or quitting stops everything a command started. Pasting several lines at once is recognized as a paste, not as Enter. `/copy` uses the Windows clipboard.
 
 ## Run
@@ -135,13 +137,15 @@ localcode --check './node_modules/.bin/tsc --noEmit' 'Update the announcements s
 
 Use `--stop-on-pass` with `--check` when the checks cover the whole request. localcode checks after each turn that edits files with its editing tools and finishes as soon as every check passes. A syntax check alone can pass before the requested behavior is complete.
 
+### Auto mode and approvals
+
 Writes, edits, shell commands, web searches and fetches show a diff, command, query or URL and ask before running: `[Y]es / [n]o / [a]lways for this tool`. Enter accepts; `a` remembers that tool for the current session. The status line shows the approval mode; `/status` also lists tools you've allowed for the session.
 
 Auto mode is on by default. On Linux and macOS, model shell commands use a workspace sandbox when available. They can run scripts, builds, pipelines and redirects, and write to the project and a private temporary directory. The sandbox starts with a clean environment and a private home directory, restricts access to host files and network connections, and protects top-level `.git`, `.agents`, `.codex` and `.aws` paths inside the project. A command can still modify or delete ordinary project files.
 
 - **Linux.** LocalCode includes Bubblewrap for x86-64 and ARM64 on glibc 2.38 or newer. It tries the bundled binary first and can fall back to `/usr/bin/bwrap` if already present. Linux must allow the helper to create user namespaces. Some distributions restrict this by executable path.
 - **macOS.** LocalCode uses the built-in Seatbelt sandbox through `/usr/bin/sandbox-exec` where available.
-- **Windows.** Auto asks before each model shell command.
+- **Windows.** Workspace sandboxing is unavailable. Auto asks for one-time approval before each model shell command, including commands that only read files or run tests. Approved commands run with your normal Windows permissions.
 
 Commands that need host access, such as a Git push, dependency download or write to Git metadata, can request a separate one-time approval to run outside the sandbox. Failed sandbox commands are never automatically rerun. If neither sandbox backend is usable on the current machine, Auto asks before running a model shell command on the host. Auto still allows project edits through the file tools and web access through the dedicated search and fetch tools. Use `--no-auto` or `/auto` to switch to Ask mode.
 
@@ -245,7 +249,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | `/handoff [path]` | Have the model write `handoff.md` (or `path`) so another session can pick up the work |
 | `/repair <command>` | Run a command; while it fails, the model fixes the project and localcode runs it again (up to 5 attempts) |
 | `/plan` | Toggle plan mode: the model can only read and search, and replies with a plan |
-| `/auto` | Toggle Auto mode with workspace sandboxing for shell commands |
+| `/auto` | Toggle Auto mode. On Windows, Auto asks before each model shell command. |
 | `/yolo` | ⚠ YOLO MODE bypasses standard approvals. Confirm to enable, repeat to disable |
 | `/help` | Show commands and keys |
 | `/exit` | Quit |
