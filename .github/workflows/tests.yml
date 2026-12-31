@@ -19,5 +19,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: macOS sandbox boundary
+        if: runner.os == 'macOS'
+        run: python -m unittest tests.test_workspace_sandbox.WorkspaceSandboxTests.test_macos_workspace_boundary -v
+      - name: macOS sandbox diagnostics
+        if: failure() && runner.os == 'macOS'
+        run: |
+          log show --last 3m --predicate 'eventMessage CONTAINS "Sandbox:" OR eventMessage CONTAINS "dyld"' 2>/dev/null | tail -60
+          find ~/Library/Logs/DiagnosticReports -name '*.ips' -mmin -4 -exec grep -E '"termination"|"exception"|"procName"|Dyld Error' {} \; 2>/dev/null | tail -30
       - name: Unit tests
         run: python -m unittest discover -s tests -t . -v
