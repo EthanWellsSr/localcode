@@ -727,6 +727,9 @@ def seatbelt_command(command, root, scratch, read_only):
     profile = [
         "(version 1)", "(deny default)",
         "(allow process-exec process-fork sysctl-read file-read-metadata)",
+        # macOS checks the root directory itself when resolving the current directory.
+        # A literal grants access to that directory entry only.
+        '(allow file-read-data (literal "/"))',
         '(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib") '
         '(subpath "/Library/Apple/System/Library") (subpath "/private/var/db/dyld"))',
         '(allow file-read* (subpath "/Library/Apple/System/Library") (subpath "/private/var/db/dyld"))',
