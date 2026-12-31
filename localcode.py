@@ -45,6 +45,7 @@ from localcode_ui import (
 
 import tools
 import localcode_providers as providers
+import localcode_models
 from localcode_mcp import MCP, clean, valid_name
 from tools import (
     DIRECT_TOOL_FORMAT, DIRECT_TOOL_NOTE, MCP_NAMES, direct_tool_format,
@@ -1511,7 +1512,7 @@ COMMANDS = {
     "/image": "attach a file with /image <path>, paste with /image, or remove with /image clear",
     "/retry": "resubmit the last rejected image prompt",
     "/model": "pick a model, or /model <name> to switch straight to one",
-    "/models": "refresh and browse model libraries",
+    "/models": "browse models or manage Hugging Face downloads (/models help)",
     "/providers": "list endpoints or add/remove a provider",
     "/load": "preload a managed model, optionally by name",
     "/unload": "release the selected managed model",
@@ -2911,6 +2912,9 @@ class Screen:
         if self.menu_closed or "\n" in self.text():
             return []
         t = self.text()
+        if t.startswith("/models ") and " " not in t[8:]:
+            return [("/models " + verb, verb, hint) for verb, hint in localcode_models.ACTIONS.items()
+                    if verb.startswith(t[8:].lower())]
         if t.startswith("/model "):
             if self.models is None:
                 try:
@@ -3184,7 +3188,7 @@ class Screen:
         elif key == "\t":
             if items:
                 full = items[self.sel][0]
-                full += " " if full == "/model" else ""
+                full += " " if full in ("/model", "/models", "/models search", "/models download") else ""
                 self.buf, self.pos = list(full), len(full)
         elif key in ("up", "down") and items:
             self.sel = (self.sel + (1 if key == "down" else -1)) % len(items)
@@ -3669,6 +3673,21 @@ def main():
                         if agent.model in PROVIDERS[ACTIVE].loaded():
                             PROVIDERS[ACTIVE].change(agent.model, False)
                         print("Released " + agent.model + ". The next prompt will load it again.")
+                    elif cmd == "/models" and rest.split() and rest.split()[0] in localcode_models.ACTIONS:
+                        screen.models = None
+                        if rest.strip() in ("search", "download"):
+                            if screen.active:
+                                screen.prefill = "/models " + rest.strip() + " "
+                                continue
+                            query = input("Search terms: " if rest.strip() == "search" else "Owner/repo: ").strip()
+                            if not query:
+                                continue
+                            rest += " " + query
+                        try:
+                            localcode_models.manage(rest, PROVIDERS, screen.choose if screen.active else pick,
+                                                    model_key(agent.model))
+                        except (KeyError, TypeError, EOFError, OverflowError) as error:
+                            raise ValueError(f"Could not process model metadata: {error}") from error
                     elif cmd in ("/model", "/models", "/load"):
                         screen.models = None
                         if cmd == "/load" and not rest.strip():

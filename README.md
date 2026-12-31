@@ -326,6 +326,24 @@ parallel = 1
 
 Start the servers separately. Edit the preset file for model-specific offload, cache and sampling options. Restart the router after editing presets, then refresh with `/models`. For a single-model llama.cpp server use kind `openai` without management.
 
+### Hugging Face model manager
+
+Use a managed local llama.cpp router with preset reloading enabled. LocalCode expects the router's existing preset file at `~/.config/llama.cpp/localcode.ini`. If you used the example above, set `LOCALCODE_MODELS_PRESET` to the absolute path of `models.ini` before starting LocalCode. Set `LOCALCODE_MODELS_DIR` to change the download folder from `~/models/huggingface`.
+
+| Command | What it does |
+| --- | --- |
+| `/models search glm` | Search public GGUF repositories and choose a file by quantization and total size. |
+| `/models download OWNER/REPO NAME` | Go straight to the file picker. Omit NAME to derive a name from the filename. |
+| `/models list` | List presets installed by the manager. |
+| `/model NAME` | Switch to a model. Bare `/models` still refreshes the full picker. |
+| `/models settings NAME` | Change context, KV cache, GPU layers and Flash Attention for an unloaded managed model. |
+| `/models benchmark NAME` | Run three short trials or test increasing inputs up to 128K, limited by the slot size. |
+| `/models remove NAME` | Confirm deletion of an unloaded managed preset and its GGUF files. |
+
+Choose a trusted publisher. LocalCode asks before downloading, verifies every shard against the repository's SHA-256 metadata and refreshes the router. Repeat the same download to resume an interruption. The context defaults to 131,072 tokens, capped at the detected model limit. Weight size excludes cache and runtime memory. Switch away before editing or removing a model. Handwritten presets remain under manual control.
+
+Benchmarks use synthetic tokens and 128 output tokens per trial. They measure prompt processing and generation separately. A benchmark can unload the previous model and leave the target loaded without changing the chat selection. On shared servers, schedule it when other clients are idle.
+
 ### Other model servers
 
 localcode can also use a server that speaks the OpenAI-style chat API, such as [Strata](https://github.com/Niko1221/Strata), llama.cpp's `llama-server`, LM Studio or vLLM. Start the server with the model loaded, then:

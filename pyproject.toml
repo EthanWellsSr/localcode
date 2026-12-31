@@ -14,4 +14,4 @@ dependencies = []
 localcode = "localcode:main"
 
 [tool.setuptools]
-py-modules = ["localcode", "localcode_ui", "localcode_os", "localcode_mcp", "localcode_providers", "tools"]
+py-modules = ["localcode", "localcode_ui", "localcode_os", "localcode_mcp", "localcode_providers", "localcode_models", "tools"]
