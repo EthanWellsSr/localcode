@@ -727,6 +727,9 @@ def seatbelt_command(command, root, scratch, read_only):
     profile = [
         "(version 1)", "(deny default)",
         "(allow process-exec process-fork sysctl-read file-read-metadata)",
+        '(allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib") '
+        '(subpath "/Library/Apple/System/Library") (subpath "/private/var/db/dyld"))',
+        '(allow file-read* (subpath "/Library/Apple/System/Library") (subpath "/private/var/db/dyld"))',
         '(allow file-read* (subpath (param "WORKSPACE")) (subpath (param "SCRATCH")))',
         '(allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))',
         '(allow file-read* (subpath "/System") (subpath "/usr") (subpath "/bin") '
