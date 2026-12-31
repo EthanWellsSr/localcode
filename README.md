@@ -223,7 +223,7 @@ The model picker is searchable too: type part of a name, parameter size, or `nat
 | --- | --- |
 | `/model` | Open the model picker, then the thinking level when the model has one, then the context window; `/model <name> [level]` switches straight to one |
 | `/mcp` | Manage MCP servers, tool discovery, imports, authentication and per-tool approvals |
-| `/models` | Refresh available libraries and open the picker |
+| `/models` | Refresh the model picker or use `/models help` for Hugging Face commands |
 | `/providers` | List, add or remove endpoints (see below) |
 | `/gpu` | List loaded models and NVIDIA memory usage when available |
 | `/load [name]` | Preload the current or named model on a managed server |

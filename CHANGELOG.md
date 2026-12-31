@@ -2,6 +2,12 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.15.0 — 2026-12-31
+
+- Search Hugging Face and download public GGUF quantizations with resumable transfers and SHA-256 verification.
+- Register downloads with a managed llama.cpp router and configure context, KV cache, GPU offload, and Flash Attention per model.
+- Measure prompt processing and generation speeds with synthetic benchmarks.
+
 ## v1.14.0 — 2026-12-30
 
 - Browse Ollama, llama.cpp routers and OpenAI-compatible endpoints together. Switch providers in a session with `/model` and keep thinking and context preferences per provider and model.
