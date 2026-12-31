@@ -73,7 +73,7 @@ SERVER_NAME = "the model server" if OPENAI else "Ollama"
 SERVER_URL = BASE_URL if OPENAI else OLLAMA_HOST
 # Context used with an OpenAI-style server that doesn't report its own, unless LOCALCODE_NUM_CTX says.
 OPENAI_FALLBACK_CTX = 32768
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 tools.VERSION = VERSION
 # Context window in tokens. LOCALCODE_NUM_CTX overrides it; otherwise /model asks and remembers it per model, and
 # set_context() changes it.
@@ -1526,7 +1526,7 @@ COMMANDS = {
     "/handoff": "have the model write handoff.md for another session to pick up from: /handoff [path]",
     "/repair": "run a command and let the model fix the project until it passes: /repair <command>",
     "/plan": "toggle plan mode: the model can only read and search, and replies with a plan",
-    "/auto": "toggle auto mode: approve safe edits, commands and fetches, ask about the rest",
+    "/auto": "toggle auto mode: sandbox shell commands and ask for host access",
     "/yolo": "⚠ YOLO MODE bypasses standard approval prompts. Confirm to enable, repeat to disable",
     "/help": "show commands and keys",
     "/exit": "quit localcode",
@@ -3798,9 +3798,8 @@ def main():
                                   "Plan mode off: the model can make changes again, with your usual approvals."))
                     elif cmd == "/auto":
                         tools.auto, tools.auto_approve = not tools.auto, False
-                        print(dim("Auto mode on: edits in this project, web searches and fetches, read-only commands, test runs and "
-                                  "git add/commit are approved, plus git push when you ask for it; anything else still "
-                                  "asks." if tools.auto else "Auto mode off."))
+                        print(dim("Auto mode on. Shell commands use the workspace sandbox when available. "
+                                  "Host access requires approval." if tools.auto else "Auto mode off."))
                     else:
                         print(red("Unknown command.") + " " + HELP)
                     continue

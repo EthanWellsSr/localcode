@@ -2,6 +2,11 @@
 
 Each version is a git tag. `localcode --version`, the header and `/status` show the version you're running.
 
+## v1.16.0 — 2026-12-31
+
+- Run Auto mode shell commands in a Bubblewrap workspace sandbox on Linux, with private temporary storage and isolated network access.
+- Request one-time approval for commands that need host access. Auto asks before running shell commands on systems without Bubblewrap.
+
 ## v1.15.0 — 2026-12-31
 
 - Search Hugging Face and download public GGUF quantizations with resumable transfers and SHA-256 verification.

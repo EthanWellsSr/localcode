@@ -683,6 +683,34 @@ def is_safe_command(command, root, request="", read_only=False):
     return all(cmd and _safe_simple_command(cmd, root, request, read_only) for cmd in commands)
 
 
+
+def workspace_command(command, root, read_only=False):
+    """Build an isolated Linux shell invocation, or return None when unavailable."""
+    bubblewrap = Path("/usr/bin/bwrap")
+    if sys.platform != "linux" or not os.access(bubblewrap, os.X_OK):
+        return None
+    system_dirs = ("usr", "bin", "sbin", "lib", "lib64", "etc", "proc", "dev", "run")
+    if root == Path("/") or root == Path("/tmp") or root.parts[1] in system_dirs:
+        return None
+    args = [str(bubblewrap), "--unshare-all", "--die-with-parent", "--new-session",
+            "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--dir", "/run/localcode-home",
+            "--setenv", "HOME", "/run/localcode-home", "--setenv", "TMPDIR", "/tmp",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8"]
+    for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache",
+                 "/etc/passwd", "/etc/group", "/etc/localtime"):
+        if Path(path).exists():
+            args.extend(("--ro-bind", path, path))
+    args.extend(("--ro-bind" if read_only else "--bind", str(root), str(root)))
+    for name in (".git", ".agents", ".codex", ".aws"):
+        path = root / name
+        target = path.resolve()
+        if target.is_relative_to(root) and target != root and target.exists():
+            args.extend(("--ro-bind", str(target), str(target)))
+    args.extend(("--chdir", str(root), "--", "/bin/bash", "-c", command))
+    return args
+
+
 def _arg_paths(arg):
     """The values in an argument that could be paths: the argument itself, a --flag=value value, and the value
     attached to a short option (-o/tmp/x, -ro../x)."""
@@ -1413,10 +1441,12 @@ class Tools:
         return (result[:MAX_TOOL_OUTPUT] + "\n... diff truncated; call diff with a narrower path.") \
             if len(result) > MAX_TOOL_OUTPUT else result
 
-    def bash(self, command, timeout=BASH_TIMEOUT, *, model=None):
+    def bash(self, command, timeout=BASH_TIMEOUT, *, outside_workspace=False, model=None):
         print(dim(f"  $ {command}"))
-        if not self.confirm("bash", "", safe=self.auto and is_safe_command(command, self.root, self.request)):
-            return "User denied the command."
+        if not isinstance(outside_workspace, bool):
+            return "Error: outside_workspace must be a boolean."
+        if self.plan and outside_workspace:
+            return PLAN_REFUSAL
         try:
             # For a plain `git commit -m ...`, add an Assisted-by trailer as its own paragraph.
             # Chained or piped commands are left untouched so their operators keep working.
@@ -1435,9 +1465,24 @@ class Tools:
                 timeout = max(1, min(MAX_BASH_TIMEOUT, int(timeout or BASH_TIMEOUT)))
             except (TypeError, ValueError):
                 timeout = BASH_TIMEOUT
-            code, out = run_process(command, self.root, timeout, shell=True)
+            sandbox = None
+            if self.plan or (self.auto and not outside_workspace):
+                sandbox = workspace_command(command, self.root, read_only=self.plan)
+            if sandbox is None:
+                if self.plan:
+                    return "Error: a read-only shell sandbox is unavailable in plan mode."
+                if outside_workspace or (self.auto and not self.auto_approve):
+                    if not self.confirm("bash outside the workspace sandbox", command, mandatory=True):
+                        return "User denied the command."
+                elif not self.confirm("bash", ""):
+                    return "User denied the command."
+            code, out = run_process(sandbox or command, self.root, timeout, shell=sandbox is None)
             out = clip_output(out.strip(), COMMAND_OUTPUT_BUDGET)
             status = f"exit code {code}" if code is not None else f"Error: command timed out after {timeout}s"
+            if sandbox and code != 0 and not self.plan:
+                status += (" (workspace sandbox). If this requires host files, network access, or a "
+                           "protected path, request approval with outside_workspace=true. The command may "
+                           "have partially run, so check its effects before retrying.")
             return f"{status}\n{out}" if out else status
         except OSError as e:
             return f"Error: couldn't run the command: {e}"
@@ -1700,7 +1745,11 @@ TOOL_SCHEMAS = [
            "use read_file to inspect their contents. Use this to understand project changes.",
            {"path": {"type": "string", "description": "project-relative file or directory; defaults to the project"}}, []),
     schema("bash", f"Run a {SHELL_LABEL} command in the project directory. Use for tests, git, builds.",
-           {"command": S, "timeout": {"type": "integer"}}, ["command"]),
+           {"command": S, "timeout": {"type": "integer"},
+            "outside_workspace": {"type": "boolean", "description":
+                "Request user approval for host access outside the Auto sandbox. "
+                "Use only when required, for example network access, Git metadata writes, or a host file."}},
+           ["command"]),
     schema("web_search", "Search the public web for sources. Returns titles, URLs and snippets. "
            "Use web_fetch for the relevant pages. Never include secrets or private data.",
            {"query": S, "count": {"type": "integer", "description": "1 to 10 results, default 5"}}, ["query"]),
